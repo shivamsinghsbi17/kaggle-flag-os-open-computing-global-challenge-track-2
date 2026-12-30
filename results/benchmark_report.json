@@ -1,0 +1,106 @@
+{
+  "environment": {
+    "torch_version": "2.12.1",
+    "cuda_available": false,
+    "has_triton": false,
+    "device_name": "CPU-only",
+    "mode": "smoke"
+  },
+  "model_config": {
+    "name": "openbmb/MiniCPM5-2B",
+    "hidden_size": 2048,
+    "intermediate_size": 6144,
+    "num_hidden_layers": 42,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 128,
+    "vocab_size": 130560,
+    "max_position_embeddings": 131072,
+    "rms_norm_eps": 1e-06,
+    "rope_theta": 5000000.0,
+    "tie_word_embeddings": false,
+    "dtype_bytes": 2
+  },
+  "capacity_analysis": [
+    {
+      "gpu": "NVIDIA T4 (16GB)",
+      "weights_gb": 4.687824249267578,
+      "kv_budget_gb": 7.9121757507324215,
+      "kv_bytes_per_token": 43008,
+      "max_kv_tokens": 197536,
+      "max_kv_blocks": 6173,
+      "block_size": 32,
+      "max_concurrent_4k_seqs": 38.58125,
+      "max_concurrent_16k_seqs": 11.347426470588236,
+      "exceeds_int32_kv_elements": false
+    },
+    {
+      "gpu": "NVIDIA P100 (16GB)",
+      "weights_gb": 4.687824249267578,
+      "kv_budget_gb": 7.9121757507324215,
+      "kv_bytes_per_token": 43008,
+      "max_kv_tokens": 197536,
+      "max_kv_blocks": 6173,
+      "block_size": 32,
+      "max_concurrent_4k_seqs": 38.58125,
+      "max_concurrent_16k_seqs": 11.347426470588236,
+      "exceeds_int32_kv_elements": false
+    },
+    {
+      "gpu": "Iluvatar CoreX BI150 (32GB)",
+      "weights_gb": 4.687824249267578,
+      "kv_budget_gb": 23.112175750732423,
+      "kv_bytes_per_token": 43008,
+      "max_kv_tokens": 577020,
+      "max_kv_blocks": 18031,
+      "block_size": 32,
+      "max_concurrent_4k_seqs": 112.69921875,
+      "max_concurrent_16k_seqs": 33.146829044117645,
+      "exceeds_int32_kv_elements": true
+    },
+    {
+      "gpu": "MetaX C500 (64GB)",
+      "weights_gb": 4.687824249267578,
+      "kv_budget_gb": 51.91217575073242,
+      "kv_bytes_per_token": 43008,
+      "max_kv_tokens": 1296044,
+      "max_kv_blocks": 40501,
+      "block_size": 32,
+      "max_concurrent_4k_seqs": 253.13359375,
+      "max_concurrent_16k_seqs": 74.45105698529412,
+      "exceeds_int32_kv_elements": true
+    }
+  ],
+  "decode_traffic_b64_4k": {
+    "batch_size": 64,
+    "kv_len": 4096,
+    "weights_read_mib": 4800.33203125,
+    "kv_read_mib": 10752.0,
+    "elementwise_rw_mib": 181.125,
+    "total_rw_mib": 15733.45703125,
+    "kv_fraction": 0.6833844576334518
+  },
+  "decode_traffic_b32_16k": {
+    "batch_size": 32,
+    "kv_len": 16384,
+    "weights_read_mib": 4800.33203125,
+    "kv_read_mib": 21504.0,
+    "elementwise_rw_mib": 90.5625,
+    "total_rw_mib": 26394.89453125,
+    "kv_fraction": 0.8147030091194541
+  },
+  "python_dispatch": {
+    "source": "real_vllm_fl_dispatch",
+    "iters": 25000,
+    "ops_per_42_layer_step": 253,
+    "upstream_call_op_ns": 890.39,
+    "upstream_cached_op_ns": 229.42,
+    "patched_cached_op_ns": 90.17,
+    "speedup_vs_upstream_cached": 2.54,
+    "speedup_vs_call_op": 9.87,
+    "call_op_step_cpu_ms": 0.2253,
+    "upstream_cached_step_cpu_ms": 0.058,
+    "optimized_step_cpu_ms": 0.0228
+  },
+  "cuda_operators": []
+}

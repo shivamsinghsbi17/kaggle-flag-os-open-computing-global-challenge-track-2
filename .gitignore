@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+.pytest_cache/
+.mypy_cache/
+dist/
+upstream_work/
+patched_work/
+benchmark_results/
+results/worker_*.json
+*.egg-info/

@@ -1,0 +1,1885 @@
+diff --git a/src/flag_gems/fused/__init__.py b/src/flag_gems/fused/__init__.py
+index 764aea7..63865c5 100644
+--- a/src/flag_gems/fused/__init__.py
++++ b/src/flag_gems/fused/__init__.py
+@@ -96,7 +96,11 @@ from flag_gems.fused.reshape_and_cache_flash import reshape_and_cache_flash
+ from flag_gems.fused.rotary_embedding import apply_rotary_pos_emb
+ from flag_gems.fused.rwkv_ka_fusion import rwkv_ka_fusion
+ from flag_gems.fused.rwkv_mm_sparsity import rwkv_mm_sparsity
+-from flag_gems.fused.silu_and_mul import silu_and_mul, silu_and_mul_out
++from flag_gems.fused.silu_and_mul import (
++    silu_and_mul,
++    silu_and_mul_out,
++    silu_and_mul_packed,
++)
+ from flag_gems.fused.silu_and_mul_with_clamp import (
+     silu_and_mul_with_clamp,
+     silu_and_mul_with_clamp_out,
+@@ -181,6 +185,7 @@ __all__ = [
+     "rwkv_mm_sparsity",
+     "silu_and_mul",
+     "silu_and_mul_out",
++    "silu_and_mul_packed",
+     "silu_and_mul_with_clamp",
+     "silu_and_mul_with_clamp_out",
+     "sinkhorn_forward",
+diff --git a/src/flag_gems/fused/fused_add_rms_norm.py b/src/flag_gems/fused/fused_add_rms_norm.py
+index c952962..0a3aa84 100644
+--- a/src/flag_gems/fused/fused_add_rms_norm.py
++++ b/src/flag_gems/fused/fused_add_rms_norm.py
+@@ -50,22 +50,72 @@ def fused_add_rms_norm_kernel(
+     input_ptr += pid * in_stride_r
+     residual_ptr += pid * r_stride_r
+ 
+-    mask = tl.arange(0, BLOCK_SIZE) < N
+     cols = tl.arange(0, BLOCK_SIZE)
+-    x = tl.load(input_ptr + cols * in_stride_c, mask, other=0.0).to(cdtype)
+-    r = tl.load(residual_ptr + cols * r_stride_c, mask, other=0.0).to(cdtype)
++    mask = cols < N
++    x = tl.load(
++        input_ptr + cols * in_stride_c, mask, other=0.0, eviction_policy="evict_first"
++    ).to(cdtype)
++    r = tl.load(
++        residual_ptr + cols * r_stride_c, mask, other=0.0, eviction_policy="evict_first"
++    ).to(cdtype)
++
++    x = x + r
++    # Write updated residual back in-place
++    tl.store(residual_ptr + cols * r_stride_c, x.to(residual_ptr.dtype.element_ty), mask=mask)
++
++    var = tl.sum(x * x, axis=0) / N
++    rrms = tl.math.rsqrt(var + eps)
++
++    w = tl.load(w_ptr + cols, mask=mask, other=0.0, cache_modifier=".ca")
++    x_normed = (x * rrms).to(input_ptr.dtype.element_ty)
++    y = x_normed * w
++    tl.store(input_ptr + cols * in_stride_c, y, mask=mask)
+ 
+-    x += r
+-    # write back to residual
+-    tl.store(residual_ptr + cols * r_stride_c, x, mask=mask)
+ 
+-    var = tl.sum(x * x / N, axis=0)
+-    rrms = 1 / tl.sqrt(var + eps)
++@libentry()
++@triton.jit(do_not_specialize=["eps"])
++def fused_add_rms_norm_persistent_kernel(
++    input_ptr,  # pointer to the input
++    residual_ptr,  # pointer to the residual
++    w_ptr,  # pointer to the weights
++    in_stride_r,
++    r_stride_r,
++    M,  # total rows
++    N,  # number of columns
++    eps,
++    BLOCK_SIZE: tl.constexpr,
++    ROWS_PER_CTA: tl.constexpr,
++):
++    """Multi-row persistent kernel that pins weight `w` once per CTA across prefill tokens."""
++    if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
++        input_ptr.dtype.element_ty == tl.bfloat16
++    ):
++        cdtype = tl.float32
++    else:
++        cdtype = input_ptr.dtype.element_ty
+ 
+-    w = tl.load(w_ptr + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0)
+-    y = (x * rrms * w).to(cdtype)
+-    # write back to input
+-    tl.store(input_ptr + cols * in_stride_c, y, mask=mask)
++    pid = tl.program_id(0)
++    cols = tl.arange(0, BLOCK_SIZE)
++    mask = cols < N
++    # Load weight vector once and reuse across all ROWS_PER_CTA rows in registers.
++    w = tl.load(w_ptr + cols, mask=mask, other=0.0)
++
++    base_row = pid * ROWS_PER_CTA
++    for r_off in tl.static_range(ROWS_PER_CTA):
++        row = base_row + r_off
++        if row < M:
++            in_row = input_ptr + row.to(tl.int64) * in_stride_r + cols
++            res_row = residual_ptr + row.to(tl.int64) * r_stride_r + cols
++            x = tl.load(in_row, mask=mask, other=0.0, eviction_policy="evict_first").to(cdtype)
++            r = tl.load(res_row, mask=mask, other=0.0, eviction_policy="evict_first").to(cdtype)
++            x = x + r
++            tl.store(res_row, x.to(residual_ptr.dtype.element_ty), mask=mask)
++
++            var = tl.sum(x * x, axis=0) / N
++            rrms = tl.math.rsqrt(var + eps)
++            x_normed = (x * rrms).to(input_ptr.dtype.element_ty)
++            y = x_normed * w
++            tl.store(in_row, y, mask=mask)
+ 
+ 
+ @libentry()
+@@ -100,11 +150,11 @@ def fused_add_rms_norm_loop_kernel(
+         r = tl.load(residual_ptr + row_start + cols, mask=mask, other=0.0).to(cdtype)
+         x = x + r
+         # write back to residual
+-        tl.store(residual_ptr + row_start + cols, x, mask=mask)
++        tl.store(residual_ptr + row_start + cols, x.to(residual_ptr.dtype.element_ty), mask=mask)
+         var_acc += x * x
+ 
+     var = tl.sum(var_acc) / N
+-    rrms = 1 / tl.sqrt(var + eps)
++    rrms = tl.math.rsqrt(var + eps)
+ 
+     # Pass 2: normalize and write back to input
+     for step in range(0, num_steps):
+@@ -114,7 +164,8 @@ def fused_add_rms_norm_loop_kernel(
+         # Re-read from residual (which now has x+r)
+         x = tl.load(residual_ptr + row_start + cols, mask=mask, other=0.0).to(cdtype)
+         w = tl.load(w_ptr + cols, mask=mask, other=0.0)
+-        y = (x * rrms * w).to(cdtype)
++        x_normed = (x * rrms).to(input_ptr.dtype.element_ty)
++        y = x_normed * w
+         tl.store(input_ptr + row_start + cols, y, mask=mask)
+ 
+ 
+@@ -134,17 +185,70 @@ def fused_add_rms_norm(x, residual, normalized_shape, weight, eps=1e-5):
+     M = math.prod(x.shape[:dim])
+     N = math.prod(normalized_shape)
+ 
+-    x = x.contiguous()
+-    residual = residual.contiguous()
+-    weight = weight.contiguous()
++    # Preserve in-place semantics without unnecessary copies when contiguous or 2D row-strided.
++    copy_back = False
++    if x.is_contiguous() and residual.is_contiguous():
++        x_work, r_work = x, residual
++        in_stride_r, r_stride_r = N, N
++    elif (
++        x.ndim == 2
++        and residual.ndim == 2
++        and len(normalized_shape) == 1
++        and x.stride(-1) == 1
++        and residual.stride(-1) == 1
++    ):
++        x_work, r_work = x, residual
++        in_stride_r, r_stride_r = x.stride(0), residual.stride(0)
++    else:
++        x_work = x.contiguous()
++        r_work = residual.contiguous()
++        in_stride_r, r_stride_r = N, N
++        copy_back = True
++
++    if not weight.is_contiguous():
++        weight = weight.contiguous()
+ 
+-    with torch_device_fn.device(x.device):
++    with torch_device_fn.device(x_work.device):
+         if N <= 4096:
+             BLOCK_SIZE = triton.next_power_of_2(N)
+-            fused_add_rms_norm_kernel[M,](
+-                x, residual, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+-            )
++            num_warps = 8 if BLOCK_SIZE >= 2048 else 4
++            if M > 256 and in_stride_r == N and r_stride_r == N:
++                rows_per_cta = 4
++                grid = (triton.cdiv(M, rows_per_cta),)
++                fused_add_rms_norm_persistent_kernel[grid](
++                    x_work,
++                    r_work,
++                    weight,
++                    in_stride_r,
++                    r_stride_r,
++                    M,
++                    N,
++                    eps,
++                    BLOCK_SIZE=BLOCK_SIZE,
++                    ROWS_PER_CTA=rows_per_cta,
++                    num_warps=num_warps,
++                )
++            else:
++                fused_add_rms_norm_kernel[(M,)](
++                    x_work,
++                    r_work,
++                    weight,
++                    in_stride_r,
++                    1,
++                    r_stride_r,
++                    1,
++                    N,
++                    eps,
++                    BLOCK_SIZE=BLOCK_SIZE,
++                    num_warps=num_warps,
++                )
+         else:
+             BLOCK_SIZE = 1024
+-            fused_add_rms_norm_loop_kernel[M,](x, residual, weight, N, eps, BLOCK_SIZE)
++            fused_add_rms_norm_loop_kernel[(M,)](
++                x_work, r_work, weight, N, eps, BLOCK_SIZE=BLOCK_SIZE
++            )
++
++    if copy_back:
++        x.copy_(x_work)
++        residual.copy_(r_work)
+     return x, residual
+diff --git a/src/flag_gems/fused/reshape_and_cache_flash.py b/src/flag_gems/fused/reshape_and_cache_flash.py
+index 5ecffec..cd363ae 100644
+--- a/src/flag_gems/fused/reshape_and_cache_flash.py
++++ b/src/flag_gems/fused/reshape_and_cache_flash.py
+@@ -44,6 +44,9 @@ def reshape_and_cache_flash_kernel(
+     k_scale,
+     v_scale,
+     n: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    EVEN_N: tl.constexpr,
++    USE_INT64_OFFSET: tl.constexpr,
+ ):
+     token_idx = tl.program_id(0)
+     slot_idx = tl.load(slot_mapping + token_idx)
+@@ -52,26 +55,90 @@ def reshape_and_cache_flash_kernel(
+ 
+     block_idx = slot_idx // block_size
+     block_offset = slot_idx % block_size
+-    i = tl.arange(0, triton.next_power_of_2(n))
+-    mask = i < n
+-
+-    src_key_idx = token_idx * key_stride + i
+-    src_value_idx = token_idx * value_stride + i
+-    head_idx = i // head_size
+-    head_offset = i % head_size
+-    tgt_key_value_idx = (
+-        block_idx * block_stride
+-        + block_offset * num_heads * head_size
+-        + head_idx * head_size
+-        + head_offset
+-    )
++    i = tl.arange(0, BLOCK_N)
++
++    # For contiguous [num_blocks, block_size, num_heads, head_size] cache,
++    # head_idx * head_size + head_offset == i directly (avoids integer div/mod).
++    if USE_INT64_OFFSET:
++        tok_i64 = token_idx.to(tl.int64)
++        src_key_idx = tok_i64 * key_stride + i
++        src_value_idx = tok_i64 * value_stride + i
++        tgt_key_value_idx = (
++            block_idx.to(tl.int64) * block_stride
++            + block_offset.to(tl.int64) * n
++            + i
++        )
++    else:
++        src_key_idx = token_idx * key_stride + i
++        src_value_idx = token_idx * value_stride + i
++        tgt_key_value_idx = block_idx * block_stride + block_offset * n + i
++
++    if EVEN_N:
++        tgt_key = tl.load(key + src_key_idx, eviction_policy="evict_first")
++        tgt_value = tl.load(value + src_value_idx, eviction_policy="evict_first")
++        tl.store(key_cache + tgt_key_value_idx, tgt_key)
++        tl.store(value_cache + tgt_key_value_idx, tgt_value)
++    else:
++        mask = i < n
++        tgt_key = tl.load(key + src_key_idx, mask=mask, eviction_policy="evict_first")
++        tgt_value = tl.load(
++            value + src_value_idx, mask=mask, eviction_policy="evict_first"
++        )
++        tl.store(key_cache + tgt_key_value_idx, tgt_key, mask=mask)
++        tl.store(value_cache + tgt_key_value_idx, tgt_value, mask=mask)
++
+ 
+-    tgt_key = tl.load(key + src_key_idx, mask=mask)
+-    tgt_value = tl.load(value + src_value_idx, mask=mask)
++@libentry()
++@triton.jit
++def reshape_and_cache_flash_packed_kernel(
++    key,
++    value,
++    key_cache,
++    value_cache,
++    slot_mapping,
++    num_tokens,
++    block_stride,
++    key_stride,
++    value_stride,
++    block_size,
++    n: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    EVEN_N: tl.constexpr,
++    TOKENS_PER_CTA: tl.constexpr,
++):
++    """Multi-token prefill KV cache store kernel reducing CTA launches by TOKENS_PER_CTA."""
++    cta_id = tl.program_id(0)
++    cols = tl.arange(0, BLOCK_N)
++    mask = cols < n
+ 
+-    # TODO: support fp8 dtype
+-    tl.store(key_cache + tgt_key_value_idx, tgt_key, mask=mask)
+-    tl.store(value_cache + tgt_key_value_idx, tgt_value, mask=mask)
++    for t_off in tl.static_range(TOKENS_PER_CTA):
++        token_idx = cta_id * TOKENS_PER_CTA + t_off
++        if token_idx < num_tokens:
++            slot_idx = tl.load(slot_mapping + token_idx)
++            if slot_idx >= 0:
++                block_idx = slot_idx // block_size
++                block_offset = slot_idx % block_size
++                src_key_idx = token_idx.to(tl.int64) * key_stride + cols
++                src_val_idx = token_idx.to(tl.int64) * value_stride + cols
++                tgt_idx = (
++                    block_idx.to(tl.int64) * block_stride
++                    + block_offset.to(tl.int64) * n
++                    + cols
++                )
++                if EVEN_N:
++                    k_vec = tl.load(key + src_key_idx, eviction_policy="evict_first")
++                    v_vec = tl.load(value + src_val_idx, eviction_policy="evict_first")
++                    tl.store(key_cache + tgt_idx, k_vec)
++                    tl.store(value_cache + tgt_idx, v_vec)
++                else:
++                    k_vec = tl.load(
++                        key + src_key_idx, mask=mask, eviction_policy="evict_first"
++                    )
++                    v_vec = tl.load(
++                        value + src_val_idx, mask=mask, eviction_policy="evict_first"
++                    )
++                    tl.store(key_cache + tgt_idx, k_vec, mask=mask)
++                    tl.store(value_cache + tgt_idx, v_vec, mask=mask)
+ 
+ 
+ def reshape_and_cache_flash(
+@@ -96,27 +163,66 @@ def reshape_and_cache_flash(
+             k_scale,
+             v_scale,
+         )
+-    else:
+-        logger.debug("GEMS RESHAPE_AND_CACHE_FLASH")
+-        # GCU300 rejects 64-bit IR; slot_mapping arrives as int64 and its
+-        # index arithmetic would emit 64-bit ops. Downcast to int32 on enflame
+-        # (mirrors the enflame concat_and_cache_mla override). Vendor+dtype
+-        # guarded so no other backend is affected.
+-        if vendor_name == "enflame" and slot_mapping.dtype == torch.int64:
+-            slot_mapping = slot_mapping.to(torch.int32)
+-        num_tokens = slot_mapping.size(0)
+-        num_heads = key.size(1)
+-        head_size = key.size(2)
+-        block_size = key_cache.size(1)
+-
+-        key_stride = key.stride(0)
+-        value_stride = value.stride(0)
+-        block_stride = key_cache.stride(0)
+-        assert key_cache.stride(0) == value_cache.stride(0)
+-
+-        grid = (num_tokens,)
+-        with torch_device_fn.device(key.device):
+-            reshape_and_cache_flash_kernel[grid](
++        return
++
++    logger.debug("GEMS RESHAPE_AND_CACHE_FLASH")
++    if vendor_name == "enflame" and slot_mapping.dtype == torch.int64:
++        slot_mapping = slot_mapping.to(torch.int32)
++    num_tokens = slot_mapping.size(0)
++    if num_tokens == 0:
++        return
++
++    num_heads = key.size(1)
++    head_size = key.size(2)
++    block_size = key_cache.size(1)
++
++    key_stride = key.stride(0)
++    value_stride = value.stride(0)
++    block_stride = key_cache.stride(0)
++    assert key_cache.stride(0) == value_cache.stride(0)
++
++    n = num_heads * head_size
++    block_n = triton.next_power_of_2(n)
++    even_n = n == block_n
++    # Fast contiguous inner layout check: [num_blocks, block_size, num_heads, head_size]
++    contiguous_inner = (
++        key_cache.stride(-1) == 1
++        and key_cache.stride(-2) == head_size
++        and key_cache.stride(1) == n
++        and value_cache.stride(-1) == 1
++        and value_cache.stride(-2) == head_size
++        and value_cache.stride(1) == n
++        and key.stride(-1) == 1
++        and key.stride(-2) == head_size
++        and value.stride(-1) == 1
++        and value.stride(-2) == head_size
++    )
++
++    with torch_device_fn.device(key.device):
++        if contiguous_inner and num_tokens >= 256:
++            tokens_per_cta = 4
++            grid = (triton.cdiv(num_tokens, tokens_per_cta),)
++            reshape_and_cache_flash_packed_kernel[grid](
++                key,
++                value,
++                key_cache,
++                value_cache,
++                slot_mapping,
++                num_tokens,
++                block_stride,
++                key_stride,
++                value_stride,
++                block_size,
++                n=n,
++                BLOCK_N=block_n,
++                EVEN_N=even_n,
++                TOKENS_PER_CTA=tokens_per_cta,
++                num_warps=2 if block_n <= 256 else 4,
++            )
++        else:
++            # Ensure even strided inner cache layouts work via standard per-token fallback
++            num_warps = 2 if block_n <= 256 else 4
++            reshape_and_cache_flash_kernel[(num_tokens,)](
+                 key,
+                 value,
+                 key_cache,
+@@ -130,5 +236,9 @@ def reshape_and_cache_flash(
+                 block_size,
+                 k_scale,
+                 v_scale,
+-                num_heads * head_size,
++                n=n,
++                BLOCK_N=block_n,
++                EVEN_N=even_n,
++                USE_INT64_OFFSET=(vendor_name != "enflame"),
++                num_warps=num_warps,
+             )
+diff --git a/src/flag_gems/fused/rotary_embedding.py b/src/flag_gems/fused/rotary_embedding.py
+index 1e5c3e2..78e9f95 100644
+--- a/src/flag_gems/fused/rotary_embedding.py
++++ b/src/flag_gems/fused/rotary_embedding.py
+@@ -26,6 +26,172 @@ from flag_gems.utils import triton_lang_extension as ext
+ logger = logging.getLogger(__name__)
+ 
+ 
++@libentry()
++@triton.jit
++def apply_rotary_pos_emb_neox_2d_inplace_kernel(
++    q_ptr,  # (n_tokens, q_heads, head_dim)
++    k_ptr,  # (n_tokens, k_heads, head_dim)
++    cos_ptr,  # (max_seq_len, half_dim)
++    sin_ptr,  # (max_seq_len, half_dim)
++    pos_ptr,  # (n_tokens,) or None
++    q_stride_s,
++    q_stride_h,
++    k_stride_s,
++    k_stride_h,
++    p_stride_s,
++    cos_stride_s,
++    sin_stride_s,
++    seq_len,
++    NUM_Q_HEADS: tl.constexpr,
++    HALF_DIM: tl.constexpr,
++    PADDED_HALF_DIM: tl.constexpr,
++    EVEN_HALF: tl.constexpr,
++):
++    """2D head-parallel split-half NeoX RoPE in-place kernel (50% fewer loads/regs)."""
++    s_id = tl.program_id(0).to(tl.int64)
++    h_id = tl.program_id(1)
++
++    if pos_ptr is None:
++        pos_id = (s_id % seq_len).to(tl.int64)
++    else:
++        pos_id = tl.load(pos_ptr + s_id * p_stride_s).to(tl.int64)
++
++    cols = tl.arange(0, PADDED_HALF_DIM)
++    c_off = pos_id * cos_stride_s + cols
++    s_off = pos_id * sin_stride_s + cols
++
++    if EVEN_HALF:
++        cos = tl.load(cos_ptr + c_off, cache_modifier=".ca").to(tl.float32)
++        sin = tl.load(sin_ptr + s_off, cache_modifier=".ca").to(tl.float32)
++    else:
++        mask = cols < HALF_DIM
++        cos = tl.load(cos_ptr + c_off, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
++        sin = tl.load(sin_ptr + s_off, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
++
++    if h_id < NUM_Q_HEADS:
++        q_base = q_ptr + s_id * q_stride_s + h_id.to(tl.int64) * q_stride_h
++        if EVEN_HALF:
++            x0 = tl.load(q_base + cols).to(tl.float32)
++            x1 = tl.load(q_base + HALF_DIM + cols).to(tl.float32)
++            y0 = (x0 * cos - x1 * sin).to(q_ptr.dtype.element_ty)
++            y1 = (x1 * cos + x0 * sin).to(q_ptr.dtype.element_ty)
++            tl.store(q_base + cols, y0)
++            tl.store(q_base + HALF_DIM + cols, y1)
++        else:
++            mask = cols < HALF_DIM
++            x0 = tl.load(q_base + cols, mask=mask, other=0.0).to(tl.float32)
++            x1 = tl.load(q_base + HALF_DIM + cols, mask=mask, other=0.0).to(tl.float32)
++            y0 = (x0 * cos - x1 * sin).to(q_ptr.dtype.element_ty)
++            y1 = (x1 * cos + x0 * sin).to(q_ptr.dtype.element_ty)
++            tl.store(q_base + cols, y0, mask=mask)
++            tl.store(q_base + HALF_DIM + cols, y1, mask=mask)
++    else:
++        k_h = (h_id - NUM_Q_HEADS).to(tl.int64)
++        k_base = k_ptr + s_id * k_stride_s + k_h * k_stride_h
++        if EVEN_HALF:
++            x0 = tl.load(k_base + cols).to(tl.float32)
++            x1 = tl.load(k_base + HALF_DIM + cols).to(tl.float32)
++            y0 = (x0 * cos - x1 * sin).to(k_ptr.dtype.element_ty)
++            y1 = (x1 * cos + x0 * sin).to(k_ptr.dtype.element_ty)
++            tl.store(k_base + cols, y0)
++            tl.store(k_base + HALF_DIM + cols, y1)
++        else:
++            mask = cols < HALF_DIM
++            x0 = tl.load(k_base + cols, mask=mask, other=0.0).to(tl.float32)
++            x1 = tl.load(k_base + HALF_DIM + cols, mask=mask, other=0.0).to(tl.float32)
++            y0 = (x0 * cos - x1 * sin).to(k_ptr.dtype.element_ty)
++            y1 = (x1 * cos + x0 * sin).to(k_ptr.dtype.element_ty)
++            tl.store(k_base + cols, y0, mask=mask)
++            tl.store(k_base + HALF_DIM + cols, y1, mask=mask)
++
++
++@libentry()
++@triton.jit
++def apply_rotary_pos_emb_neox_2d_kernel(
++    oq_ptr,
++    ok_ptr,
++    q_ptr,
++    k_ptr,
++    cos_ptr,
++    sin_ptr,
++    pos_ptr,
++    q_stride_s,
++    q_stride_h,
++    k_stride_s,
++    k_stride_h,
++    oq_stride_s,
++    oq_stride_h,
++    ok_stride_s,
++    ok_stride_h,
++    p_stride_s,
++    cos_stride_s,
++    sin_stride_s,
++    seq_len,
++    NUM_Q_HEADS: tl.constexpr,
++    HALF_DIM: tl.constexpr,
++    PADDED_HALF_DIM: tl.constexpr,
++    EVEN_HALF: tl.constexpr,
++):
++    """2D head-parallel split-half NeoX RoPE out-of-place kernel."""
++    s_id = tl.program_id(0).to(tl.int64)
++    h_id = tl.program_id(1)
++
++    if pos_ptr is None:
++        pos_id = (s_id % seq_len).to(tl.int64)
++    else:
++        pos_id = tl.load(pos_ptr + s_id * p_stride_s).to(tl.int64)
++
++    cols = tl.arange(0, PADDED_HALF_DIM)
++    c_off = pos_id * cos_stride_s + cols
++    s_off = pos_id * sin_stride_s + cols
++
++    if EVEN_HALF:
++        cos = tl.load(cos_ptr + c_off, cache_modifier=".ca").to(tl.float32)
++        sin = tl.load(sin_ptr + s_off, cache_modifier=".ca").to(tl.float32)
++    else:
++        mask = cols < HALF_DIM
++        cos = tl.load(cos_ptr + c_off, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
++        sin = tl.load(sin_ptr + s_off, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
++
++    if h_id < NUM_Q_HEADS:
++        q_in = q_ptr + s_id * q_stride_s + h_id.to(tl.int64) * q_stride_h
++        q_out = oq_ptr + s_id * oq_stride_s + h_id.to(tl.int64) * oq_stride_h
++        if EVEN_HALF:
++            x0 = tl.load(q_in + cols).to(tl.float32)
++            x1 = tl.load(q_in + HALF_DIM + cols).to(tl.float32)
++            y0 = (x0 * cos - x1 * sin).to(oq_ptr.dtype.element_ty)
++            y1 = (x1 * cos + x0 * sin).to(oq_ptr.dtype.element_ty)
++            tl.store(q_out + cols, y0)
++            tl.store(q_out + HALF_DIM + cols, y1)
++        else:
++            mask = cols < HALF_DIM
++            x0 = tl.load(q_in + cols, mask=mask, other=0.0).to(tl.float32)
++            x1 = tl.load(q_in + HALF_DIM + cols, mask=mask, other=0.0).to(tl.float32)
++            y0 = (x0 * cos - x1 * sin).to(oq_ptr.dtype.element_ty)
++            y1 = (x1 * cos + x0 * sin).to(oq_ptr.dtype.element_ty)
++            tl.store(q_out + cols, y0, mask=mask)
++            tl.store(q_out + HALF_DIM + cols, y1, mask=mask)
++    else:
++        k_h = (h_id - NUM_Q_HEADS).to(tl.int64)
++        k_in = k_ptr + s_id * k_stride_s + k_h * k_stride_h
++        k_out = ok_ptr + s_id * ok_stride_s + k_h * ok_stride_h
++        if EVEN_HALF:
++            x0 = tl.load(k_in + cols).to(tl.float32)
++            x1 = tl.load(k_in + HALF_DIM + cols).to(tl.float32)
++            y0 = (x0 * cos - x1 * sin).to(ok_ptr.dtype.element_ty)
++            y1 = (x1 * cos + x0 * sin).to(ok_ptr.dtype.element_ty)
++            tl.store(k_out + cols, y0)
++            tl.store(k_out + HALF_DIM + cols, y1)
++        else:
++            mask = cols < HALF_DIM
++            x0 = tl.load(k_in + cols, mask=mask, other=0.0).to(tl.float32)
++            x1 = tl.load(k_in + HALF_DIM + cols, mask=mask, other=0.0).to(tl.float32)
++            y0 = (x0 * cos - x1 * sin).to(ok_ptr.dtype.element_ty)
++            y1 = (x1 * cos + x0 * sin).to(ok_ptr.dtype.element_ty)
++            tl.store(k_out + cols, y0, mask=mask)
++            tl.store(k_out + HALF_DIM + cols, y1, mask=mask)
++
++
+ @libentry()
+ @triton.jit
+ def apply_rotary_pos_emb_kernel(
+@@ -252,14 +418,53 @@ def apply_rotary_pos_emb(
+     k = k.view(-1, k.shape[-2], k.shape[-1])
+ 
+     n_tokens, q_heads, head_dim = q.shape
++    k_heads = k.shape[-2]
++
++    # Fast 2D head-parallel split-half NeoX path when last dim is contiguous
++    if (
++        not rotary_interleaved
++        and (head_dim & 1) == 0
++        and q.stride(2) == 1
++        and k.stride(2) == 1
++    ):
++        half_dim = head_dim // 2
++        padded_half_dim = max(triton.next_power_of_2(half_dim), 16)
++        even_half = half_dim == padded_half_dim
++        num_warps = 2 if padded_half_dim <= 64 else 4
++        grid = (n_tokens, q_heads + k_heads)
++        p_stride = position_ids.stride(0) if position_ids is not None else 0
++        seq_len_arg = seq_len if seq_len is not None else 1
++
++        if inplace:
++            with torch_device_fn.device(q.device):
++                apply_rotary_pos_emb_neox_2d_inplace_kernel[grid](
++                    q,
++                    k,
++                    cos,
++                    sin,
++                    position_ids,
++                    q.stride(0),
++                    q.stride(1),
++                    k.stride(0),
++                    k.stride(1),
++                    p_stride,
++                    cos.stride(0),
++                    sin.stride(0),
++                    seq_len_arg,
++                    NUM_Q_HEADS=q_heads,
++                    HALF_DIM=half_dim,
++                    PADDED_HALF_DIM=padded_half_dim,
++                    EVEN_HALF=even_half,
++                    num_warps=num_warps,
++                )
++            return q.view(q_shape), k.view(k_shape)
+ 
+-    # The block size must be the next power of two, sometimes we need to pad it.
+-    padded_head_dim = max(triton.next_power_of_2(head_dim), 16)
+-
+-    if inplace:
+-        grid = (n_tokens,)
+-        with torch_device_fn.device(q.device):
+-            apply_rotary_pos_emb_inplace_kernel[grid](
++        q_embed = torch.empty_like(q)
++        k_embed = torch.empty_like(k)
++        with torch_device_fn.device(q_embed.device):
++            apply_rotary_pos_emb_neox_2d_kernel[grid](
++                q_embed,
++                k_embed,
+                 q,
+                 k,
+                 cos,
+@@ -267,32 +472,31 @@ def apply_rotary_pos_emb(
+                 position_ids,
+                 q.stride(0),
+                 q.stride(1),
+-                q.stride(2),
+                 k.stride(0),
+                 k.stride(1),
+-                k.stride(2),
+-                position_ids.stride(0) if position_ids is not None else 0,
++                q_embed.stride(0),
++                q_embed.stride(1),
++                k_embed.stride(0),
++                k_embed.stride(1),
++                p_stride,
+                 cos.stride(0),
+                 sin.stride(0),
+-                seq_len,
+-                q.shape[-2],
+-                k.shape[-2],
+-                head_dim,
+-                padded_head_dim,
+-                rotary_interleaved,
+-                MAX_POSITION_EMBEDDINGS=cos.shape[0],
++                seq_len_arg,
++                NUM_Q_HEADS=q_heads,
++                HALF_DIM=half_dim,
++                PADDED_HALF_DIM=padded_half_dim,
++                EVEN_HALF=even_half,
++                num_warps=num_warps,
+             )
+-        return q.view(q_shape), k.view(k_shape)
+-    # If not inplace, we need to create new tensors for q_embed and k_embed
+-    else:
+-        q_embed = torch.empty_like(q)
+-        k_embed = torch.empty_like(k)
++        return q_embed.view(q_shape), k_embed.view(k_shape)
+ 
++    # Generic fallback (interleaved or strided last dim)
++    padded_head_dim = max(triton.next_power_of_2(head_dim), 16)
++
++    if inplace:
+         grid = (n_tokens,)
+-        with torch_device_fn.device(q_embed.device):
+-            apply_rotary_pos_emb_kernel[grid](
+-                q_embed,
+-                k_embed,
++        with torch_device_fn.device(q.device):
++            apply_rotary_pos_emb_inplace_kernel[grid](
+                 q,
+                 k,
+                 cos,
+@@ -304,23 +508,55 @@ def apply_rotary_pos_emb(
+                 k.stride(0),
+                 k.stride(1),
+                 k.stride(2),
+-                q_embed.stride(0),
+-                q_embed.stride(1),
+-                q_embed.stride(2),
+-                k_embed.stride(0),
+-                k_embed.stride(1),
+-                k_embed.stride(2),
+                 position_ids.stride(0) if position_ids is not None else 0,
+                 cos.stride(0),
+                 sin.stride(0),
+                 seq_len,
+-                q.shape[-2],
+-                k.shape[-2],
++                q_heads,
++                k_heads,
+                 head_dim,
+                 padded_head_dim,
+                 rotary_interleaved,
+                 MAX_POSITION_EMBEDDINGS=cos.shape[0],
+             )
+-        q_embed = q_embed.view(q_shape)
+-        k_embed = k_embed.view(k_shape)
+-        return q_embed, k_embed
++        return q.view(q_shape), k.view(k_shape)
++
++    q_embed = torch.empty_like(q)
++    k_embed = torch.empty_like(k)
++
++    grid = (n_tokens,)
++    with torch_device_fn.device(q_embed.device):
++        apply_rotary_pos_emb_kernel[grid](
++            q_embed,
++            k_embed,
++            q,
++            k,
++            cos,
++            sin,
++            position_ids,
++            q.stride(0),
++            q.stride(1),
++            q.stride(2),
++            k.stride(0),
++            k.stride(1),
++            k.stride(2),
++            q_embed.stride(0),
++            q_embed.stride(1),
++            q_embed.stride(2),
++            k_embed.stride(0),
++            k_embed.stride(1),
++            k_embed.stride(2),
++            position_ids.stride(0) if position_ids is not None else 0,
++            cos.stride(0),
++            sin.stride(0),
++            seq_len,
++            q_heads,
++            k_heads,
++            head_dim,
++            padded_head_dim,
++            rotary_interleaved,
++            MAX_POSITION_EMBEDDINGS=cos.shape[0],
++        )
++    q_embed = q_embed.view(q_shape)
++    k_embed = k_embed.view(k_shape)
++    return q_embed, k_embed
+diff --git a/src/flag_gems/fused/silu_and_mul.py b/src/flag_gems/fused/silu_and_mul.py
+index c5b182d..1641d19 100644
+--- a/src/flag_gems/fused/silu_and_mul.py
++++ b/src/flag_gems/fused/silu_and_mul.py
+@@ -13,12 +13,14 @@
+ # limitations under the License.
+ 
+ import logging
++import math
+ 
+ import torch
+ import triton
+ import triton.language as tl
+ 
+-from flag_gems.utils import pointwise_dynamic
++from flag_gems.runtime import torch_device_fn
++from flag_gems.utils import libentry, pointwise_dynamic
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -31,6 +33,40 @@ def silu_and_mul_kernel(x, y):
+     return x_silu * y
+ 
+ 
++@libentry()
++@triton.jit
++def silu_and_mul_packed_kernel(
++    x_ptr,
++    out_ptr,
++    d,
++    BLOCK_N: tl.constexpr,
++    EVEN_D: tl.constexpr,
++):
++    """Direct 2D coalesced SwiGLU kernel for packed [M, 2*d] tensors."""
++    row = tl.program_id(0).to(tl.int64)
++    col_block = tl.program_id(1)
++    cols = col_block * BLOCK_N + tl.arange(0, BLOCK_N)
++
++    in_row = x_ptr + row * (2 * d)
++    out_row = out_ptr + row * d
++
++    if EVEN_D:
++        gate = tl.load(in_row + cols, eviction_policy="evict_first").to(tl.float32)
++        up = tl.load(in_row + d + cols, eviction_policy="evict_first").to(tl.float32)
++        res = (gate * tl.sigmoid(gate)) * up
++        tl.store(out_row + cols, res.to(out_ptr.dtype.element_ty))
++    else:
++        mask = cols < d
++        gate = tl.load(
++            in_row + cols, mask=mask, other=0.0, eviction_policy="evict_first"
++        ).to(tl.float32)
++        up = tl.load(
++            in_row + d + cols, mask=mask, other=0.0, eviction_policy="evict_first"
++        ).to(tl.float32)
++        res = (gate * tl.sigmoid(gate)) * up
++        tl.store(out_row + cols, res.to(out_ptr.dtype.element_ty), mask=mask)
++
++
+ @pointwise_dynamic(
+     promotion_methods=[(0, 1, 2, "DEFAULT"), (0, 1, 2, "DEFAULT")], num_outputs=2
+ )
+@@ -60,6 +96,8 @@ class SiluAndMul(torch.autograd.Function):
+ 
+ 
+ def silu_and_mul(A, B):
++    if not torch.is_grad_enabled():
++        return silu_and_mul_kernel(A, B)
+     return SiluAndMul.apply(A, B)
+ 
+ 
+@@ -67,3 +105,41 @@ def silu_and_mul_out(A, B, out):
+     logger.debug("GEMS SILU AND MUL OUT")
+     silu_and_mul_kernel(A, B, out0=out)
+     return out
++
++
++def silu_and_mul_packed(x: torch.Tensor) -> torch.Tensor:
++    """Compute silu(x[..., :d]) * x[..., d:] directly on packed [..., 2*d] tensor.
++
++    Bypasses slicing, autograd.Function, and @pointwise_dynamic stride inspection
++    during inference while falling back cleanly for non-contiguous inputs.
++    """
++    two_d = x.shape[-1]
++    d = two_d // 2
++    if d == 0 or (two_d & 1) != 0:
++        raise ValueError(f"Expected even last dimension for silu_and_mul_packed, got {x.shape}")
++
++    if not x.is_contiguous() or torch.is_grad_enabled():
++        return silu_and_mul(x[..., :d], x[..., d:])
++
++    M = math.prod(x.shape[:-1]) if x.ndim > 1 else 1
++    out = torch.empty((*x.shape[:-1], d), device=x.device, dtype=x.dtype)
++    if M == 0:
++        return out
++
++    # Use smaller tile for small-M decode so SMs stay saturated across d (e.g. 6144 -> 12 blocks/row)
++    BLOCK_N = 512 if M <= 128 else 1024
++    if d < BLOCK_N:
++        BLOCK_N = max(128, triton.next_power_of_2(d))
++    num_warps = 4 if BLOCK_N <= 512 else 8
++    grid = (M, triton.cdiv(d, BLOCK_N))
++
++    with torch_device_fn.device(x.device):
++        silu_and_mul_packed_kernel[grid](
++            x,
++            out,
++            d,
++            BLOCK_N=BLOCK_N,
++            EVEN_D=(d % BLOCK_N == 0),
++            num_warps=num_warps,
++        )
++    return out
+diff --git a/src/flag_gems/modules/activation.py b/src/flag_gems/modules/activation.py
+index 9a48788..22d3528 100644
+--- a/src/flag_gems/modules/activation.py
++++ b/src/flag_gems/modules/activation.py
+@@ -18,6 +18,7 @@ import torch
+ import torch.nn as nn
+ 
+ import flag_gems
++from flag_gems.fused.silu_and_mul import silu_and_mul_packed
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -25,6 +26,7 @@ has_c_extension = False  # Disable C extension for now, as we have not implement
+ 
+ __all__ = [
+     "gems_silu_and_mul",
++    "gems_silu_and_mul_packed",
+     "GemsSiluAndMul",
+ ]
+ 
+@@ -38,6 +40,11 @@ def gems_silu_and_mul(
+     return flag_gems.silu_and_mul(x, y)
+ 
+ 
++def gems_silu_and_mul_packed(x: torch.Tensor) -> torch.Tensor:
++    """Fast inference SwiGLU on packed [..., 2*d] input without slice/pointwise_dynamic overhead."""
++    return silu_and_mul_packed(x)
++
++
+ class GemsSiluAndMul(nn.Module):
+     """
+     Fused Silu and Mul activation function.
+diff --git a/src/flag_gems/modules/normalization.py b/src/flag_gems/modules/normalization.py
+index 1bb6339..e24c4a4 100644
+--- a/src/flag_gems/modules/normalization.py
++++ b/src/flag_gems/modules/normalization.py
+@@ -35,6 +35,7 @@ from torch.nn import Parameter, init
+ 
+ import flag_gems
+ from flag_gems.config import use_c_extension
++from flag_gems.ops.rms_norm import rms_norm_forward_inference
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -47,24 +48,20 @@ __all__ = [
+ def gems_rms_forward(
+     x: torch.Tensor, residual: Optional[torch.Tensor], weight: torch.Tensor, eps: float
+ ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+-    add_residual = residual is not None
+-    if add_residual:
++    if residual is not None:
+         if use_c_extension:
+             logger.debug("GEMS CUSTOM FUSED_ADD_RMS_NORM(C EXTENSION)")
+             torch.ops.flag_gems.fused_add_rms_norm(x, residual, weight, eps)
+             return x, residual
+-        else:
+-            logger.debug("GEMS CUSTOM FUSED_ADD_RMS_NORM")
+-            return flag_gems.fused_add_rms_norm(
+-                x, residual, list(weight.size()), weight, eps
+-            )
+-    else:
+-        if use_c_extension:
+-            logger.debug("GEMS CUSTOM RMS_NORM(C EXTENSION)")
+-            return torch.ops.flag_gems.rms_norm(x, weight, eps)
+-        else:
+-            logger.debug("GEMS CUSTOM RMS_NORM")
+-            return flag_gems.rms_norm(x, list(weight.size()), weight, eps)
++        return flag_gems.fused_add_rms_norm(
++            x, residual, weight.shape, weight, eps
++        )
++    if use_c_extension:
++        logger.debug("GEMS CUSTOM RMS_NORM(C EXTENSION)")
++        return torch.ops.flag_gems.rms_norm(x, weight, eps)
++    if not torch.is_grad_enabled():
++        return rms_norm_forward_inference(x, weight.shape, weight, eps)
++    return flag_gems.rms_norm(x, list(weight.size()), weight, eps)
+ 
+ 
+ class GemsRMSNorm(nn.Module):
+diff --git a/src/flag_gems/ops/attention.py b/src/flag_gems/ops/attention.py
+index a209eda..ec8a9e0 100644
+--- a/src/flag_gems/ops/attention.py
++++ b/src/flag_gems/ops/attention.py
+@@ -23,7 +23,12 @@ import triton.language as tl
+ 
+ from flag_gems import runtime
+ from flag_gems.config import use_c_extension
+-from flag_gems.ops.flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt
++from flag_gems.ops.flash_api import (
++    mha_fwd,
++    mha_paged_gqa_decode_splitkv,
++    mha_varlan_fwd,
++    mha_varlan_fwd_opt,
++)
+ from flag_gems.ops.flash_kernel import keep
+ from flag_gems.runtime import torch_device_fn
+ from flag_gems.utils import libentry, libtuner
+@@ -1368,8 +1373,8 @@ def flash_attn_varlen_func(
+     """
+     if fa_version != 2:
+         raise RuntimeError("Only FA2 is implemented.")
+-    if num_splits > 0:
+-        raise RuntimeError("num_splits > 0 is not implemented in GEMS.")
++    if num_splits < 0:
++        raise RuntimeError("num_splits must be >= 0 in GEMS.")
+     if use_c_extension:
+         logger.debug("GEMS FLASH_ATTN_VARLEN_FUNC(C EXTENSION)")
+         with torch_device_fn.device(q.device):
+@@ -1426,22 +1431,52 @@ def flash_attn_varlen_func(
+             assert len(window_size) == 2
+             real_window_size = (window_size[0], window_size[1])
+         q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
+-        dummy_cu_seqlens_k = torch.empty_like(cu_seqlens_q)
+         max_seqlen_q = (
+             max_seqlen_q.item() if hasattr(max_seqlen_q, "item") else max_seqlen_q
+         )
+         max_seqlen_k = (
+             max_seqlen_k.item() if hasattr(max_seqlen_k, "item") else max_seqlen_k
+         )
++
++        # Fast Split-KV Paged GQA Decode path (eliminates SM starvation on 4k/16k decode)
++        can_use_paged_splitkv = (
++            block_table is not None
++            and seqused_k is not None
++            and cu_seqlens_k is None
++            and max_seqlen_q == 1
++            and q.shape[0] == (cu_seqlens_q.numel() - 1)
++            and alibi_slopes is None
++            and dropout_p == 0.0
++            and softcap == 0.0
++            and real_window_size[0] < 0
++            and real_window_size[1] < 0
++            and not (return_softmax_lse and dropout_p > 0)
++            and q.shape[-1] <= 256
++            and q.shape[1] % k.shape[2] == 0
++        )
++        if can_use_paged_splitkv:
++            split_out, split_lse = mha_paged_gqa_decode_splitkv(
++                q,
++                k,
++                v,
++                out,
++                seqused_k,
++                block_table,
++                max_seqlen_k,
++                softmax_scale,
++                return_softmax_lse=return_softmax_lse,
++                num_splits=num_splits,
++            )
++            if split_out is not None:
++                return (split_out, split_lse) if return_softmax_lse else split_out
++
+         out, q, k, v, softmax_lse, *_ = mha_varlan_fwd(
+             q,
+             k,
+             v,
+             out,
+             cu_seqlens_q,
+-            # cu_seqlens_k not used since we use seqused_k, but flash_api.cpp
+-            # still wants it so we pass all zeros
+-            dummy_cu_seqlens_k if cu_seqlens_k is None else cu_seqlens_k,
++            cu_seqlens_k,
+             seqused_k,
+             None,
+             block_table,
+@@ -1550,8 +1585,8 @@ def flash_attn_varlen_opt_func(
+     """
+     if fa_version != 2:
+         raise RuntimeError("Only FA2 is implemented.")
+-    if num_splits > 0:
+-        raise RuntimeError("num_splits > 0 is not implemented in GEMS.")
++    if num_splits < 0:
++        raise RuntimeError("num_splits must be >= 0 in GEMS.")
+     if use_c_extension:
+         logger.debug("GEMS FLASH_ATTN_VARLEN_FUNC(C EXTENSION)")
+         with torch_device_fn.device(q.device):
+diff --git a/src/flag_gems/ops/flash_api.py b/src/flag_gems/ops/flash_api.py
+index a0ba73f..bf0dfcd 100644
+--- a/src/flag_gems/ops/flash_api.py
++++ b/src/flag_gems/ops/flash_api.py
+@@ -26,6 +26,8 @@ from flag_gems.ops.flash_kernel import (
+     flash_fwd_kernel,
+     flash_fwd_splitkv_combine_kernel,
+     flash_fwd_splitkv_kernel,
++    flash_paged_gqa_decode_combine_kernel,
++    flash_paged_gqa_decode_splitkv_kernel,
+     flash_varlen_fwd_kernel,
+ )
+ from flag_gems.runtime import torch_device_fn
+@@ -286,8 +288,9 @@ def mha_varlan_fwd(
+     assert cu_seqlens_q.dtype == torch.int32
+     assert cu_seqlens_q.is_contiguous()
+ 
+-    assert cu_seqlens_k.dtype == torch.int32
+-    assert cu_seqlens_k.is_contiguous()
++    if cu_seqlens_k is not None:
++        assert cu_seqlens_k.dtype == torch.int32
++        assert cu_seqlens_k.is_contiguous()
+ 
+     is_paged = page_table is not None
+     if not is_paged:
+@@ -310,7 +313,8 @@ def mha_varlan_fwd(
+ 
+     assert k.size() == v.size()
+     assert cu_seqlens_q.size() == (batch_size + 1,)
+-    assert cu_seqlens_k.size() == (batch_size + 1,)
++    if cu_seqlens_k is not None:
++        assert cu_seqlens_k.size() == (batch_size + 1,)
+ 
+     # Check output shape
+     if out is not None:
+@@ -446,7 +450,7 @@ def mha_varlan_fwd(
+             )
+         else:
+             is_dropout = False
+-            philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
++            philox_args = None
+ 
+         p_dropout = 1 - p_dropout
+         p_dropout_in_uint8_t = math.floor(p_dropout * 255.0)
+@@ -459,7 +463,7 @@ def mha_varlan_fwd(
+                 device=q_device,
+             )
+         else:
+-            p = torch.empty((), device=q_device)
++            p = None
+ 
+         if zero_tensors:
+             out.zero_()
+@@ -590,10 +594,134 @@ def mha_varlan_fwd(
+             lse = lse.reshape(num_heads_k, batch_size, max_seqlen_q)
+             lse = lse.reshape(num_heads_k * max_seqlen_q, batch_size)
+ 
+-        unused = torch.empty((), dtype=torch.int64, device=q_device)
++        unused = None
+     return out, q, k, v, lse, philox_args, unused, p
+ 
+ 
++def _choose_paged_decode_splits(
++    batch_size: int, num_heads_k: int, max_seqlen_k: int, num_sms: int, num_splits: int
++) -> int:
++    if num_splits > 0:
++        return min(num_splits, 8, max(1, triton.cdiv(max_seqlen_k, 64)))
++    if max_seqlen_k < 256 or batch_size == 0:
++        return 1
++    base_ctas = batch_size * num_heads_k
++    if base_ctas >= 2 * num_sms and max_seqlen_k < 2048:
++        return 1
++    target_ctas = max(2 * num_sms, base_ctas)
++    desired = triton.cdiv(target_ctas, max(1, base_ctas))
++    max_by_len = max(1, max_seqlen_k // 128)
++    return max(1, min(8, desired, max_by_len))
++
++
++def mha_paged_gqa_decode_splitkv(
++    q,
++    k,
++    v,
++    out,
++    seqused_k,
++    page_table,
++    max_seqlen_k: int,
++    softmax_scale: float,
++    return_softmax_lse: bool = False,
++    num_splits: int = 0,
++):
++    """High-occupancy Split-KV paged GQA decode for single-token decode batches."""
++    CHECK_DEVICE(q), CHECK_DEVICE(k), CHECK_DEVICE(v)
++    batch_size, num_heads, head_size = q.shape
++    num_heads_k = k.shape[2]
++    page_block_size = k.shape[1]
++    q_groups = num_heads // num_heads_k
++
++    num_sms = torch_device_fn.get_device_properties(q.device).multi_processor_count
++    n_splits = _choose_paged_decode_splits(
++        batch_size, num_heads_k, max_seqlen_k, num_sms, num_splits
++    )
++    if n_splits <= 1:
++        return None, None
++
++    if out is None:
++        out = torch.empty_like(q, dtype=v.dtype)
++
++    block_g = max(16, triton.next_power_of_2(q_groups))
++    block_k = max(16, triton.next_power_of_2(head_size))
++    block_n = 64
++    max_n_splits = max(2, triton.next_power_of_2(n_splits))
++
++    M_LOG2E = 1.4426950408889634074
++    scale_log2 = softmax_scale * M_LOG2E
++
++    with torch_device_fn.device(q.device):
++        out_splits = torch.empty(
++            (batch_size, num_heads, n_splits, head_size),
++            dtype=torch.float32,
++            device=q.device,
++        )
++        lse_splits = torch.empty(
++            (batch_size, num_heads, n_splits),
++            dtype=torch.float32,
++            device=q.device,
++        )
++        lse = (
++            torch.empty((num_heads, batch_size), dtype=torch.float32, device=q.device)
++            if return_softmax_lse
++            else None
++        )
++
++        flash_paged_gqa_decode_splitkv_kernel[(batch_size, num_heads_k, n_splits)](
++            q,
++            k,
++            v,
++            out_splits,
++            lse_splits,
++            seqused_k,
++            page_table,
++            q.stride(0),
++            q.stride(1),
++            k.stride(0),
++            k.stride(1),
++            k.stride(2),
++            v.stride(0),
++            v.stride(1),
++            v.stride(2),
++            page_table.stride(0),
++            batch_size,
++            max_seqlen_k,
++            n_splits,
++            scale_softmax=softmax_scale,
++            scale_softmax_log2=scale_log2,
++            num_heads=num_heads,
++            num_heads_k=num_heads_k,
++            G=q_groups,
++            head_dim=head_size,
++            page_block_size=page_block_size,
++            BLOCK_G=block_g,
++            BLOCK_N=block_n,
++            BLOCK_K=block_k,
++            num_warps=4,
++            num_stages=2 if page_block_size >= 16 else 1,
++        )
++
++        flash_paged_gqa_decode_combine_kernel[(batch_size, num_heads)](
++            out,
++            lse if return_softmax_lse else out,
++            out_splits,
++            lse_splits,
++            out.stride(0),
++            out.stride(1),
++            batch_size,
++            n_splits,
++            WRITE_LSE=return_softmax_lse,
++            num_heads=num_heads,
++            head_dim=head_size,
++            BLOCK_K=block_k,
++            MAX_N_SPLITS=max_n_splits,
++            num_warps=4,
++        )
++
++    return out, lse
++
++
+ def mha_varlan_fwd_opt(
+     q,
+     k,
+@@ -634,8 +762,9 @@ def mha_varlan_fwd_opt(
+     assert cu_seqlens_q.dtype == torch.int32
+     assert cu_seqlens_q.is_contiguous()
+ 
+-    assert cu_seqlens_k.dtype == torch.int32
+-    assert cu_seqlens_k.is_contiguous()
++    if cu_seqlens_k is not None:
++        assert cu_seqlens_k.dtype == torch.int32
++        assert cu_seqlens_k.is_contiguous()
+ 
+     is_paged = page_table is not None
+     if not is_paged:
+@@ -658,7 +787,8 @@ def mha_varlan_fwd_opt(
+ 
+     assert k.size() == v.size()
+     assert cu_seqlens_q.size() == (batch_size + 1,)
+-    assert cu_seqlens_k.size() == (batch_size + 1,)
++    if cu_seqlens_k is not None:
++        assert cu_seqlens_k.size() == (batch_size + 1,)
+ 
+     # Check output shape
+     if out is not None:
+@@ -1066,7 +1196,7 @@ def mha_fwd(
+             )
+         else:
+             is_dropout = False
+-            philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
++            philox_args = None
+ 
+         p_dropout = 1 - p_dropout
+         p_dropout_in_uint8_t = math.floor(p_dropout * 255.0)
+@@ -1079,7 +1209,7 @@ def mha_fwd(
+                 device=q_device,
+             )
+         else:
+-            p = torch.empty((), device=q_device)
++            p = None
+ 
+         M_LOG2E = 1.4426950408889634074
+         if softcap > 0.0:
+diff --git a/src/flag_gems/ops/flash_kernel.py b/src/flag_gems/ops/flash_kernel.py
+index 134075b..6c12213 100644
+--- a/src/flag_gems/ops/flash_kernel.py
++++ b/src/flag_gems/ops/flash_kernel.py
+@@ -1659,3 +1659,200 @@ def flash_varlen_fwd_kernel(
+         lse,
+         mask=lse_row_offset < (lse_offset + q_len),
+     )
++
++
++@libentry()
++@triton.jit(
++    do_not_specialize=[
++        "batch_size",
++        "max_seqlen_k",
++        "n_splits",
++    ]
++)
++def flash_paged_gqa_decode_splitkv_kernel(
++    q_ptr,  # [batch_size, num_heads, head_dim]
++    k_ptr,  # [num_pages, page_block_size, num_heads_k, head_dim]
++    v_ptr,  # [num_pages, page_block_size, num_heads_k, head_dim]
++    out_splits_ptr,  # [batch_size, num_heads, n_splits, head_dim], fp32
++    lse_splits_ptr,  # [batch_size, num_heads, n_splits], fp32
++    seqused_k_ptr,  # [batch_size], int32
++    page_table_ptr,  # [batch_size, max_num_pages], int32
++    q_row_stride,
++    q_head_stride,
++    k_page_stride,
++    k_row_stride,
++    k_head_stride,
++    v_page_stride,
++    v_row_stride,
++    v_head_stride,
++    page_table_batch_stride,
++    batch_size,
++    max_seqlen_k,
++    n_splits,
++    scale_softmax: tl.constexpr,
++    scale_softmax_log2: tl.constexpr,
++    num_heads: tl.constexpr,
++    num_heads_k: tl.constexpr,
++    G: tl.constexpr,
++    head_dim: tl.constexpr,
++    page_block_size: tl.constexpr,
++    BLOCK_G: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    """Split-KV paged GQA decode kernel packing all G query heads per KV head."""
++    bid = tl.program_id(0)
++    hk_id = tl.program_id(1)
++    split_id = tl.program_id(2)
++
++    k_len = tl.load(seqused_k_ptr + bid).to(tl.int32)
++    total_n_blocks = tl.cdiv(k_len, BLOCK_N)
++    blocks_per_split = tl.cdiv(total_n_blocks, n_splits)
++    start_block = split_id * blocks_per_split
++    end_block = tl.minimum(start_block + blocks_per_split, total_n_blocks)
++
++    g_offs = tl.arange(0, BLOCK_G)
++    d_offs = tl.arange(0, BLOCK_K)
++    g_mask = g_offs < G
++    d_mask = d_offs < head_dim
++    q_head_offs = hk_id * G + g_offs
++
++    split_lse_ptrs = (
++        lse_splits_ptr
++        + (bid.to(tl.int64) * num_heads + q_head_offs.to(tl.int64)) * n_splits
++        + split_id
++    )
++    split_out_ptrs = (
++        out_splits_ptr
++        + ((bid.to(tl.int64) * num_heads + q_head_offs[:, None].to(tl.int64)) * n_splits + split_id)
++        * head_dim
++        + d_offs[None, :]
++    )
++
++    if start_block >= end_block:
++        tl.store(split_lse_ptrs, float("-inf"), mask=g_mask)
++        tl.store(
++            split_out_ptrs,
++            tl.zeros((BLOCK_G, BLOCK_K), dtype=tl.float32),
++            mask=g_mask[:, None] & d_mask[None, :],
++        )
++        return
++
++    q_ptrs = (
++        q_ptr
++        + bid.to(tl.int64) * q_row_stride
++        + q_head_offs[:, None].to(tl.int64) * q_head_stride
++        + d_offs[None, :]
++    )
++    Q = tl.load(q_ptrs, mask=g_mask[:, None] & d_mask[None, :], other=0.0)
++
++    k_base = k_ptr + hk_id.to(tl.int64) * k_head_stride
++    v_base = v_ptr + hk_id.to(tl.int64) * v_head_stride
++    pt_row = page_table_ptr + bid.to(tl.int64) * page_table_batch_stride
++
++    acc_ = tl.zeros((BLOCK_G, BLOCK_K), dtype=tl.float32)
++    rowmax_ = tl.full((BLOCK_G,), float("-inf"), dtype=tl.float32)
++    rowsum_ = tl.zeros((BLOCK_G,), dtype=tl.float32)
++    n_offs = tl.arange(0, BLOCK_N)
++
++    for n_block in range(start_block, end_block):
++        kv_idx = n_block * BLOCK_N + n_offs
++        kv_mask = kv_idx < k_len
++        logical_page = kv_idx // page_block_size
++        page_off = kv_idx % page_block_size
++        phys_page = tl.load(pt_row + logical_page, mask=kv_mask, other=0).to(tl.int64)
++
++        k_off = phys_page * k_page_stride + page_off.to(tl.int64) * k_row_stride
++        v_off = phys_page * v_page_stride + page_off.to(tl.int64) * v_row_stride
++
++        K = tl.load(
++            k_base + k_off[None, :] + d_offs[:, None],
++            mask=kv_mask[None, :] & d_mask[:, None],
++            other=0.0,
++        )
++        V = tl.load(
++            v_base + v_off[:, None] + d_offs[None, :],
++            mask=kv_mask[:, None] & d_mask[None, :],
++            other=0.0,
++        )
++
++        S = tl.dot(Q, K, out_dtype=tl.float32)
++        S = tl.where(kv_mask[None, :], S, float("-inf"))
++
++        m_ij = tl.max(S, axis=1)
++        m_new = tl.maximum(rowmax_, m_ij)
++        m_new_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++        p_scale = tl.where(
++            rowmax_ == float("-inf"),
++            0.0,
++            tl.math.exp2((rowmax_ - m_new_safe) * scale_softmax_log2),
++        )
++        P = tl.math.exp2(S * scale_softmax_log2 - m_new_safe[:, None] * scale_softmax_log2)
++        rowsum_ = rowsum_ * p_scale + tl.sum(P, axis=1)
++        acc_ = acc_ * p_scale[:, None] + tl.dot(
++            P.to(v_ptr.dtype.element_ty), V, out_dtype=tl.float32
++        )
++        rowmax_ = m_new
++
++    valid_row = (rowsum_ > 0.0) & (rowmax_ != float("-inf"))
++    inv_sum = tl.where(valid_row, 1.0 / rowsum_, 0.0)
++    out_norm = acc_ * inv_sum[:, None]
++    lse = tl.where(valid_row, rowmax_ * scale_softmax + tl.log(rowsum_), float("-inf"))
++
++    tl.store(split_lse_ptrs, lse, mask=g_mask)
++    tl.store(split_out_ptrs, out_norm, mask=g_mask[:, None] & d_mask[None, :])
++
++
++@libentry()
++@triton.jit(do_not_specialize=["n_splits"])
++def flash_paged_gqa_decode_combine_kernel(
++    out_ptr,  # [batch_size, num_heads, head_dim]
++    lse_ptr,  # [num_heads, batch_size] or None
++    out_splits_ptr,  # [batch_size, num_heads, n_splits, head_dim]
++    lse_splits_ptr,  # [batch_size, num_heads, n_splits]
++    o_row_stride,
++    o_head_stride,
++    batch_size,
++    n_splits,
++    WRITE_LSE: tl.constexpr,
++    num_heads: tl.constexpr,
++    head_dim: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    MAX_N_SPLITS: tl.constexpr,
++):
++    """Combine partial paged GQA decode splits via numerically stable LSE reduction."""
++    bid = tl.program_id(0)
++    hid = tl.program_id(1)
++
++    s_offs = tl.arange(0, MAX_N_SPLITS)
++    s_mask = s_offs < n_splits
++    d_offs = tl.arange(0, BLOCK_K)
++    d_mask = d_offs < head_dim
++
++    lse_base = lse_splits_ptr + (bid.to(tl.int64) * num_heads + hid) * n_splits
++    lse_s = tl.load(lse_base + s_offs, mask=s_mask, other=float("-inf"))
++    max_lse = tl.max(lse_s, axis=0)
++    safe_max = tl.where(max_lse == float("-inf"), 0.0, max_lse)
++
++    valid_s = s_mask & (lse_s != float("-inf"))
++    w_s = tl.where(valid_s, tl.exp(lse_s - safe_max), 0.0)
++    z_sum = tl.sum(w_s, axis=0)
++    weights = tl.where(z_sum > 0.0, w_s / z_sum, 0.0)
++
++    out_base = (
++        out_splits_ptr
++        + (bid.to(tl.int64) * num_heads + hid) * n_splits * head_dim
++    )
++    out_splits = tl.load(
++        out_base + s_offs[:, None] * head_dim + d_offs[None, :],
++        mask=valid_s[:, None] & d_mask[None, :],
++        other=0.0,
++    )
++    out_vec = tl.sum(weights[:, None] * out_splits, axis=0).to(out_ptr.dtype.element_ty)
++
++    o_ptrs = out_ptr + bid.to(tl.int64) * o_row_stride + hid.to(tl.int64) * o_head_stride + d_offs
++    tl.store(o_ptrs, out_vec, mask=d_mask)
++
++    if WRITE_LSE:
++        final_lse = tl.where(z_sum > 0.0, safe_max + tl.log(z_sum), float("-inf"))
++        tl.store(lse_ptr + hid.to(tl.int64) * batch_size + bid, final_lse)
+diff --git a/src/flag_gems/ops/rms_norm.py b/src/flag_gems/ops/rms_norm.py
+index 0acf10a..d120a92 100644
+--- a/src/flag_gems/ops/rms_norm.py
++++ b/src/flag_gems/ops/rms_norm.py
+@@ -63,7 +63,7 @@ def rms_norm_kernel(
+     x = tl.load(in_ptr + cols * x_stride_c, mask, other=0.0).to(cdtype)
+ 
+     var = tl.sum(x * x, axis=0) / N
+-    rrms = 1 / tl.sqrt(var + eps)
++    rrms = tl.math.rsqrt(var + eps)
+ 
+     w = tl.load(w_ptr + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0)
+     # Cast x_normed back to input dtype before multiplying with weight
+@@ -74,6 +74,82 @@ def rms_norm_kernel(
+     tl.store(INV_RMS + pid, rrms)
+ 
+ 
++@libentry()
++@triton.jit(do_not_specialize=["eps"])
++def rms_norm_infer_kernel(
++    out_ptr,  # pointer to the output
++    in_ptr,  # pointer to the input
++    w_ptr,  # pointer to the weights
++    y_stride_r,
++    x_stride_r,
++    N,  # number of columns in X
++    eps,  # epsilon to avoid division by zero
++    BLOCK_SIZE: tl.constexpr,
++):
++    """Inference-only RMSNorm kernel without inv_rms allocation or write."""
++    if tl.constexpr(in_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
++        in_ptr.dtype.element_ty == tl.bfloat16
++    ):
++        cdtype = tl.float32
++    else:
++        cdtype = in_ptr.dtype.element_ty
++
++    pid = tl.program_id(0)
++    cols = tl.arange(0, BLOCK_SIZE)
++    mask = cols < N
++
++    x = tl.load(
++        in_ptr + pid * x_stride_r + cols, mask, other=0.0, eviction_policy="evict_first"
++    ).to(cdtype)
++    var = tl.sum(x * x, axis=0) / N
++    rrms = tl.math.rsqrt(var + eps)
++
++    w = tl.load(w_ptr + cols, mask=mask, other=0.0, cache_modifier=".ca")
++    x_normed = (x * rrms).to(in_ptr.dtype.element_ty)
++    y = x_normed * w
++    tl.store(out_ptr + pid * y_stride_r + cols, y, mask=mask)
++
++
++@libentry()
++@triton.jit(do_not_specialize=["eps"])
++def rms_norm_infer_persistent_kernel(
++    out_ptr,
++    in_ptr,
++    w_ptr,
++    M,
++    N,
++    eps,
++    BLOCK_SIZE: tl.constexpr,
++    ROWS_PER_CTA: tl.constexpr,
++):
++    """Persistent multi-row inference RMSNorm pinning `w` once across ROWS_PER_CTA rows."""
++    if tl.constexpr(in_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
++        in_ptr.dtype.element_ty == tl.bfloat16
++    ):
++        cdtype = tl.float32
++    else:
++        cdtype = in_ptr.dtype.element_ty
++
++    pid = tl.program_id(0)
++    cols = tl.arange(0, BLOCK_SIZE)
++    mask = cols < N
++    w = tl.load(w_ptr + cols, mask=mask, other=0.0)
++
++    base_row = pid * ROWS_PER_CTA
++    for r_off in tl.static_range(ROWS_PER_CTA):
++        row = base_row + r_off
++        if row < M:
++            row_off = row.to(tl.int64) * N + cols
++            x = tl.load(
++                in_ptr + row_off, mask=mask, other=0.0, eviction_policy="evict_first"
++            ).to(cdtype)
++            var = tl.sum(x * x, axis=0) / N
++            rrms = tl.math.rsqrt(var + eps)
++            x_normed = (x * rrms).to(in_ptr.dtype.element_ty)
++            y = x_normed * w
++            tl.store(out_ptr + row_off, y, mask=mask)
++
++
+ @libentry()
+ @triton.autotune(
+     configs=runtime.get_tuned_config("rms_norm_loop"),
+@@ -116,7 +192,7 @@ def rms_norm_loop_kernel(
+     acc += x * x
+ 
+     var = tl.sum(acc) / N
+-    rrms = 1 / tl.sqrt(var + eps)
++    rrms = tl.math.rsqrt(var + eps)
+     tl.store(INV_RMS + pid, rrms)
+ 
+     # Pass 2: normalize in reverse order (better L2 cache reuse)
+@@ -306,6 +382,63 @@ def rms_norm_out(result, x, normalized_shape, weight, eps=1e-5):
+     return result
+ 
+ 
++def rms_norm_forward_inference(x, normalized_shape, weight, eps=1e-5):
++    """Zero-autograd, zero-inv_rms-alloc forward path for LLM inference."""
++    dim = x.ndim - len(normalized_shape)
++    M = math.prod(x.shape[:dim])
++    N = math.prod(normalized_shape)
++
++    if N > 4096:
++        y, _ = rms_norm_forward(x, normalized_shape, weight, eps=eps)
++        return y
++
++    if x.is_contiguous():
++        x_in = x
++        x_stride_r = N
++    elif x.ndim == 2 and len(normalized_shape) == 1 and x.stride(-1) == 1:
++        x_in = x
++        x_stride_r = x.stride(0)
++    else:
++        x_in = x.contiguous()
++        x_stride_r = N
++
++    if not weight.is_contiguous():
++        weight = weight.contiguous()
++
++    y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
++    BLOCK_SIZE = triton.next_power_of_2(N)
++    num_warps = 8 if BLOCK_SIZE >= 2048 else 4
++
++    with torch_device_fn.device(x.device):
++        if M > 256 and x_stride_r == N:
++            rows_per_cta = 4
++            grid = (triton.cdiv(M, rows_per_cta),)
++            rms_norm_infer_persistent_kernel[grid](
++                y,
++                x_in,
++                weight,
++                M,
++                N,
++                eps,
++                BLOCK_SIZE=BLOCK_SIZE,
++                ROWS_PER_CTA=rows_per_cta,
++                num_warps=num_warps,
++            )
++        else:
++            rms_norm_infer_kernel[(M,)](
++                y,
++                x_in,
++                weight,
++                N,
++                x_stride_r,
++                N,
++                eps,
++                BLOCK_SIZE=BLOCK_SIZE,
++                num_warps=num_warps,
++            )
++    return y
++
++
+ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
+     logger.debug("GEMS RMS_NORM FORWARD")
+     dim = x.ndim - len(normalized_shape)
+@@ -320,7 +453,10 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
+     with torch_device_fn.device(x.device):
+         if N <= 4096:
+             BLOCK_SIZE = triton.next_power_of_2(N)
+-            rms_norm_kernel[M,](y, inv_rms, x, weight, N, 1, N, 1, N, eps, BLOCK_SIZE)
++            num_warps = 8 if BLOCK_SIZE >= 2048 else 4
++            rms_norm_kernel[M,](
++                y, inv_rms, x, weight, N, 1, N, 1, N, eps, BLOCK_SIZE, num_warps=num_warps
++            )
+         else:
+             rms_norm_loop_kernel[M,](y, inv_rms, x, weight, N, eps)
+ 
+@@ -403,4 +539,6 @@ class RmsNorm(torch.autograd.Function):
+ 
+ 
+ def rms_norm(x, normalized_shape, weight, eps=1e-5):
++    if not torch.is_grad_enabled():
++        return rms_norm_forward_inference(x, normalized_shape, weight, eps)
+     return RmsNorm.apply(x, normalized_shape, weight, eps)
+diff --git a/src/flag_gems/runtime/backend/_nvidia/__init__.py b/src/flag_gems/runtime/backend/_nvidia/__init__.py
+index 4454964..16227d2 100644
+--- a/src/flag_gems/runtime/backend/_nvidia/__init__.py
++++ b/src/flag_gems/runtime/backend/_nvidia/__init__.py
+@@ -26,6 +26,7 @@ Mapping from NVIDIA GPU compute capability major version
+ to architecture codename.
+ 
+ Example:
++  7.x -> Turing (T4)
+   8.x -> Ampere (A100)
+   9.x -> Hopper (H100)
+ """
+@@ -33,6 +34,7 @@ Example:
+ ARCH_MAP = {
+     "9": "hopper",
+     "8": "ampere",
++    "7": "turing",
+ }
+ 
+ 
+diff --git a/src/flag_gems/runtime/backend/_nvidia/fused/fused_add_rms_norm.py b/src/flag_gems/runtime/backend/_nvidia/fused/fused_add_rms_norm.py
+index 599b819..9a783fc 100644
+--- a/src/flag_gems/runtime/backend/_nvidia/fused/fused_add_rms_norm.py
++++ b/src/flag_gems/runtime/backend/_nvidia/fused/fused_add_rms_norm.py
+@@ -12,70 +12,6 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-import logging
+-import math
++from flag_gems.fused.fused_add_rms_norm import fused_add_rms_norm
+ 
+-import triton
+-import triton.language as tl
+-
+-from flag_gems.runtime import torch_device_fn
+-from flag_gems.utils import libentry
+-from flag_gems.utils import triton_lang_extension as ext
+-
+-logger = logging.getLogger(__name__)
+-
+-
+-@libentry()
+-@triton.jit(do_not_specialize=["eps"])
+-def fused_add_rms_norm_kernel(
+-    X,  # pointer to the input
+-    R,  # pointer to the residual
+-    W,  # pointer to the weights
+-    x_stride_r,  # how much to increase the pointer when moving by 1 row
+-    x_stride_c,  # how much to increase the pointer when moving by 1 col
+-    r_stride_r,  # how much to increase the pointer when moving by 1 row
+-    r_stride_c,  # how much to increase the pointer when moving by 1 col
+-    N,  # number of columns in X
+-    eps,  # epsilon to avoid division by zero
+-    BLOCK_SIZE: tl.constexpr,
+-):
+-    pid = ext.program_id(0)
+-    X += pid * x_stride_r
+-    R += pid * r_stride_r
+-
+-    mask = tl.arange(0, BLOCK_SIZE) < N
+-    cols = tl.arange(0, BLOCK_SIZE)
+-    x = tl.load(X + cols * x_stride_c, mask, other=0.0).to(tl.float32)
+-    r = tl.load(R + cols * r_stride_c, mask, other=0.0).to(tl.float32)
+-
+-    x += r
+-    # write back to residual
+-    tl.store(R + cols * r_stride_c, x, mask=mask)
+-
+-    var = tl.sum(x * x / N, axis=0)
+-    rrms = 1 / tl.sqrt(var + eps)
+-
+-    w = tl.load(W + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0)
+-    y = (x * rrms).to(X.dtype.element_ty) * w
+-    # write back to input
+-    tl.store(X + cols * x_stride_c, y, mask=mask)
+-
+-
+-def fused_add_rms_norm(x, residual, normalized_shape, weight, eps=1e-5):
+-    print(
+-        "\n .......test for mutibackend specific fused op fused_add_rms_norm ........\n"
+-    )
+-    dim = x.ndim - len(normalized_shape)
+-    M = math.prod(x.shape[:dim])
+-    N = math.prod(normalized_shape)
+-
+-    BLOCK_SIZE = triton.next_power_of_2(N)
+-    x = x.contiguous()
+-    residual = residual.contiguous()
+-    weight = weight.contiguous()
+-
+-    with torch_device_fn.device(x.device):
+-        fused_add_rms_norm_kernel[M,](
+-            x, residual, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+-        )
+-    return x, residual
++__all__ = ["fused_add_rms_norm"]
+diff --git a/src/flag_gems/runtime/backend/_nvidia/turing/tune_configs.yaml b/src/flag_gems/runtime/backend/_nvidia/turing/tune_configs.yaml
+new file mode 100644
+index 0000000..6324841
+--- /dev/null
++++ b/src/flag_gems/runtime/backend/_nvidia/turing/tune_configs.yaml
+@@ -0,0 +1,77 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++# Turing (sm_75, 64 KB shared memory per SM) tuned configs for MiniCPM5-2B
++mm:
++  - META:
++      BLOCK_M: 16
++      BLOCK_N: 64
++      BLOCK_K: 64
++    num_stages: 2
++    num_warps: 4
++  - META:
++      BLOCK_M: 32
++      BLOCK_N: 64
++      BLOCK_K: 64
++    num_stages: 2
++    num_warps: 4
++  - META:
++      BLOCK_M: 32
++      BLOCK_N: 128
++      BLOCK_K: 32
++    num_stages: 2
++    num_warps: 4
++  - META:
++      BLOCK_M: 64
++      BLOCK_N: 64
++      BLOCK_K: 64
++    num_stages: 2
++    num_warps: 4
++  - META:
++      BLOCK_M: 64
++      BLOCK_N: 128
++      BLOCK_K: 32
++    num_stages: 2
++    num_warps: 4
++  - META:
++      BLOCK_M: 128
++      BLOCK_N: 64
++      BLOCK_K: 32
++    num_stages: 2
++    num_warps: 4
++  - META:
++      BLOCK_M: 128
++      BLOCK_N: 128
++      BLOCK_K: 32
++    num_stages: 2
++    num_warps: 8
++attention:
++  - META:
++      BLOCK_M: 64
++      BLOCK_N: 32
++      PRE_LOAD_V: false
++    num_warps: 4
++    num_stages: 2
++  - META:
++      BLOCK_M: 64
++      BLOCK_N: 64
++      PRE_LOAD_V: false
++    num_warps: 4
++    num_stages: 2
++  - META:
++      BLOCK_M: 32
++      BLOCK_N: 64
++      PRE_LOAD_V: false
++    num_warps: 4
++    num_stages: 2

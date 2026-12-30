@@ -1,0 +1,723 @@
+diff --git a/vllm_fl/dispatch/__init__.py b/vllm_fl/dispatch/__init__.py
+index c3fb287..9bad287 100644
+--- a/vllm_fl/dispatch/__init__.py
++++ b/vllm_fl/dispatch/__init__.py
+@@ -143,92 +143,82 @@ def resolve_op(op_name: str):
+     return get_default_manager().resolve(op_name)
+ 
+ 
++from . import io_dumper as _io_dumper
++from . import types as _types_mod
++
+ # Fast-path opt-out: set VLLM_FL_OP_FAST_PATH=0 to disable per-op fn caching
+ # in hot OOT layers and route every call back through OpManager.call.
+ _OP_FAST_PATH_ENABLED = os.environ.get("VLLM_FL_OP_FAST_PATH", "1") == "1"
+ 
+ 
+ class CachedOp:
+-    """Resolve an op once at the call site and refresh on policy changes.
+-
+-    OpManager.call preserves fallback and IO-dump hooks, but it also pays the
+-    manager/fallback path on every invocation. Hot layer paths can use CachedOp
+-    to call the resolved implementation directly after the first lookup.
+-
+-    The cache is invalidated by both OpManager.policy_epoch and
+-    PolicyManager.policy_epoch. The latter matters for policy_context() and
+-    set_global_policy(), which can change the effective backend without
+-    touching the OpManager instance.
++    """Resolve an op once at the call site and refresh on policy/epoch changes.
+ 
+-    Cache refresh is best-effort under concurrent calls. If another thread
+-    changes policy at the same time, a call may observe the previous impl once
+-    before the next epoch check refreshes it.
++    Hot layer paths call the resolved implementation directly in 1 integer epoch
++    check without repeated singleton/policy/dump lookups, while preserving exact
++    fallback and IO-dump behavior when policies change or dumping is active.
+     """
+ 
+     __slots__ = (
+         "_op_name",
+         "_impl",
++        "_fn",
+         "_use_manager_call",
+-        "_manager_id",
+-        "_manager_epoch",
+-        "_policy_epoch",
++        "_dispatch_epoch",
+     )
+ 
+     def __init__(self, op_name: str) -> None:
+         self._op_name = op_name
+         self._impl = None
++        self._fn = None
+         self._use_manager_call = False
+-        self._manager_id = -1
+-        self._manager_epoch = -1
+-        self._policy_epoch = -1
++        self._dispatch_epoch = -1
+ 
+-    def __call__(self, *args, **kwargs):
++    def _refresh_or_slow(self, *args, **kwargs):
+         mgr = get_default_manager()
+-
+-        if not _OP_FAST_PATH_ENABLED:
++        if not _OP_FAST_PATH_ENABLED or _io_dumper._enabled:
+             return mgr.call(self._op_name, *args, **kwargs)
+ 
+-        if is_dump_enabled():
+-            return mgr.call(self._op_name, *args, **kwargs)
+-
+-        manager_epoch = mgr.policy_epoch
+-        manager_id = id(mgr)
+-        policy_epoch = get_policy_epoch()
+-        if (
+-            self._manager_id != manager_id
+-            or self._manager_epoch != manager_epoch
+-            or self._policy_epoch != policy_epoch
+-        ):
+-            self._impl = None
+-            self._use_manager_call = False
++        impl = mgr._resolve_impl(self._op_name)
++        mgr._record_first_use(self._op_name, impl)
++        self._impl = impl
++        self._fn = impl.fn
++        self._use_manager_call = False
++        self._dispatch_epoch = _types_mod._DISPATCH_EPOCH
++        try:
++            return impl.fn(*args, **kwargs)
++        except Exception:
++            return self._handle_exception(mgr, impl, *args, **kwargs)
+ 
+-        if self._use_manager_call:
+-            return mgr.call(self._op_name, *args, **kwargs)
++    def _handle_exception(self, mgr, impl, *args, **kwargs):
++        self._impl = None
++        self._fn = None
++        self._dispatch_epoch = -1
++        if get_policy().strict:
++            raise
++        mgr._mark_failed_impl(self._op_name, impl.impl_id)
++        self._use_manager_call = True
++        return mgr.call(self._op_name, *args, **kwargs)
+ 
+-        impl = self._impl
++    def __call__(self, *args, **kwargs):
++        fn = self._fn
+         if (
+-            impl is None
+-            or self._manager_id != manager_id
+-            or self._manager_epoch != manager_epoch
+-            or self._policy_epoch != policy_epoch
++            fn is not None
++            and self._dispatch_epoch == _types_mod._DISPATCH_EPOCH
++            and _OP_FAST_PATH_ENABLED
++            and not _io_dumper._enabled
+         ):
+-            impl = mgr._resolve_impl(self._op_name)
+-            mgr._record_first_use(self._op_name, impl)
+-            self._impl = impl
+-            # resolve() can initialize the manager and bump its epoch.
+-            self._manager_id = manager_id
+-            self._manager_epoch = mgr.policy_epoch
+-            self._policy_epoch = get_policy_epoch()
++            try:
++                return fn(*args, **kwargs)
++            except Exception:
++                return self._handle_exception(
++                    get_default_manager(), self._impl, *args, **kwargs
++                )
+ 
+-        try:
+-            return impl.fn(*args, **kwargs)
+-        except Exception:
+-            self._impl = None
+-            if get_policy().strict:
+-                raise
+-            mgr._mark_failed_impl(self._op_name, impl.impl_id)
+-            self._use_manager_call = True
+-            return mgr.call(self._op_name, *args, **kwargs)
++        if self._use_manager_call and self._dispatch_epoch == _types_mod._DISPATCH_EPOCH:
++            return get_default_manager().call(self._op_name, *args, **kwargs)
++
++        return self._refresh_or_slow(*args, **kwargs)
+ 
+ 
+ __all__ = [
+diff --git a/vllm_fl/dispatch/backends/flaggems/flaggems.py b/vllm_fl/dispatch/backends/flaggems/flaggems.py
+index bc6077a..160f785 100644
+--- a/vllm_fl/dispatch/backends/flaggems/flaggems.py
++++ b/vllm_fl/dispatch/backends/flaggems/flaggems.py
+@@ -16,6 +16,12 @@ import os
+ from vllm_fl.dispatch.backends.base import Backend
+ 
+ 
++_silu_and_mul_fn = None
++_gelu_and_mul_fn = None
++_rms_norm_fn = None
++_rotary_embedding_fn = None
++
++
+ class FlagGemsBackend(Backend):
+     """
+     FlagGems backend for operator implementations.
+@@ -70,9 +76,12 @@ class FlagGemsBackend(Backend):
+         Returns:
+             Output tensor of shape [..., d]
+         """
+-        from .impl.activation import silu_and_mul_flaggems
++        global _silu_and_mul_fn
++        if _silu_and_mul_fn is None:
++            from .impl.activation import silu_and_mul_flaggems
+ 
+-        return silu_and_mul_flaggems(obj, x)
++            _silu_and_mul_fn = silu_and_mul_flaggems
++        return _silu_and_mul_fn(obj, x)
+ 
+     def gelu_and_mul(self, obj, x: torch.Tensor) -> torch.Tensor:
+         """
+@@ -85,9 +94,12 @@ class FlagGemsBackend(Backend):
+         Returns:
+             Output tensor of shape [..., d]
+         """
+-        from .impl.activation import gelu_and_mul_flaggems
++        global _gelu_and_mul_fn
++        if _gelu_and_mul_fn is None:
++            from .impl.activation import gelu_and_mul_flaggems
+ 
+-        return gelu_and_mul_flaggems(obj, x)
++            _gelu_and_mul_fn = gelu_and_mul_flaggems
++        return _gelu_and_mul_fn(obj, x)
+ 
+     def rms_norm(
+         self,
+@@ -106,9 +118,12 @@ class FlagGemsBackend(Backend):
+         Returns:
+             Normalized tensor, or tuple of (normalized, residual) if residual is provided
+         """
+-        from .impl.normalization import rms_norm_flaggems
++        global _rms_norm_fn
++        if _rms_norm_fn is None:
++            from .impl.normalization import rms_norm_flaggems
+ 
+-        return rms_norm_flaggems(obj, x, residual)
++            _rms_norm_fn = rms_norm_flaggems
++        return _rms_norm_fn(obj, x, residual)
+ 
+     def rotary_embedding(
+         self,
+@@ -137,9 +152,12 @@ class FlagGemsBackend(Backend):
+         Returns:
+             Tuple of (embedded_query, embedded_key)
+         """
+-        from .impl.rotary import rotary_embedding_flaggems
++        global _rotary_embedding_fn
++        if _rotary_embedding_fn is None:
++            from .impl.rotary import rotary_embedding_flaggems
+ 
+-        return rotary_embedding_flaggems(
++            _rotary_embedding_fn = rotary_embedding_flaggems
++        return _rotary_embedding_fn(
+             obj,
+             query,
+             key,
+diff --git a/vllm_fl/dispatch/backends/flaggems/impl/activation.py b/vllm_fl/dispatch/backends/flaggems/impl/activation.py
+index d8e1492..9454838 100644
+--- a/vllm_fl/dispatch/backends/flaggems/impl/activation.py
++++ b/vllm_fl/dispatch/backends/flaggems/impl/activation.py
+@@ -8,39 +8,42 @@ from __future__ import annotations
+ 
+ import torch
+ 
++_gems_silu_and_mul_packed = None
++_gems_silu_and_mul = None
++_gelu_and_mul = None
++
+ 
+ def silu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
+     """
+     SiLU activation followed by element-wise multiplication using FlagGems.
+ 
+-    Args:
+-        obj: The calling obj (for interface consistency)
+-        x: Input tensor of shape [..., 2*d]
+-
+-    Returns:
+-        Output tensor of shape [..., d]
++    Uses the packed Triton path when available to avoid tensor slicing and
++    @pointwise_dynamic stride/autograd overhead.
+     """
+-    from flag_gems.modules.activation import gems_silu_and_mul
++    global _gems_silu_and_mul_packed, _gems_silu_and_mul
++    if _gems_silu_and_mul_packed is None:
++        import flag_gems.modules.activation as _act
++
++        _gems_silu_and_mul_packed = getattr(_act, "gems_silu_and_mul_packed", False)
++        _gems_silu_and_mul = _act.gems_silu_and_mul
++
++    if _gems_silu_and_mul_packed:
++        return _gems_silu_and_mul_packed(x)
+ 
+     d = x.shape[-1] // 2
+-    x1, x2 = x[..., :d], x[..., d:]
+-    return gems_silu_and_mul(x1, x2)
++    return _gems_silu_and_mul(x[..., :d], x[..., d:])
+ 
+ 
+ def gelu_and_mul_flaggems(obj, x: torch.Tensor) -> torch.Tensor:
+     """
+     GELU activation followed by element-wise multiplication using FlagGems.
+-
+-    Args:
+-        obj: The calling obj (for interface consistency)
+-        x: Input tensor of shape [..., 2*d]
+-
+-    Returns:
+-        Output tensor of shape [..., d]
+     """
+-    from flag_gems.fused import gelu_and_mul
++    global _gelu_and_mul
++    if _gelu_and_mul is None:
++        from flag_gems.fused import gelu_and_mul
++
++        _gelu_and_mul = gelu_and_mul
+ 
+     approximate = getattr(obj, "approximate", "none") if obj is not None else "none"
+     d = x.shape[-1] // 2
+-    x1, x2 = x[..., :d], x[..., d:]
+-    return gelu_and_mul(x1, x2, approximate)
++    return _gelu_and_mul(x[..., :d], x[..., d:], approximate)
+diff --git a/vllm_fl/dispatch/backends/flaggems/impl/normalization.py b/vllm_fl/dispatch/backends/flaggems/impl/normalization.py
+index c2e6905..aea74f5 100644
+--- a/vllm_fl/dispatch/backends/flaggems/impl/normalization.py
++++ b/vllm_fl/dispatch/backends/flaggems/impl/normalization.py
+@@ -10,6 +10,8 @@ from typing import Optional, Union
+ 
+ import torch
+ 
++_gems_rms_forward = None
++
+ 
+ def rms_norm_flaggems(
+     obj,
+@@ -27,10 +29,10 @@ def rms_norm_flaggems(
+     Returns:
+         Normalized tensor, or tuple of (normalized, residual) if residual is provided
+     """
+-    from flag_gems.modules.normalization import gems_rms_forward
++    global _gems_rms_forward
++    if _gems_rms_forward is None:
++        from flag_gems.modules.normalization import gems_rms_forward
+ 
+-    # Get weight and epsilon from obj
+-    weight = obj.weight
+-    epsilon = obj.variance_epsilon
++        _gems_rms_forward = gems_rms_forward
+ 
+-    return gems_rms_forward(x, residual, weight, epsilon)
++    return _gems_rms_forward(x, residual, obj.weight, obj.variance_epsilon)
+diff --git a/vllm_fl/dispatch/backends/flaggems/impl/rotary.py b/vllm_fl/dispatch/backends/flaggems/impl/rotary.py
+index b4cb5c3..bf11ade 100644
+--- a/vllm_fl/dispatch/backends/flaggems/impl/rotary.py
++++ b/vllm_fl/dispatch/backends/flaggems/impl/rotary.py
+@@ -8,6 +8,8 @@ from __future__ import annotations
+ 
+ import torch
+ 
++_gems_rope_forward = None
++
+ 
+ def rotary_embedding_flaggems(
+     obj,
+@@ -21,23 +23,14 @@ def rotary_embedding_flaggems(
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """
+     Apply rotary position embedding using FlagGems.
+-
+-    Args:
+-        obj: The calling obj (for interface consistency)
+-        query: Query tensor
+-        key: Key tensor
+-        cos: Cosine cache
+-        sin: Sine cache
+-        position_ids: Position indices
+-        rotary_interleaved: Whether to use interleaved rotary
+-        inplace: Whether to modify tensors in-place
+-
+-    Returns:
+-        Tuple of (embedded_query, embedded_key)
+     """
+-    from flag_gems.modules.rotary_embedding import gems_rope_forward
++    global _gems_rope_forward
++    if _gems_rope_forward is None:
++        from flag_gems.modules.rotary_embedding import gems_rope_forward
++
++        _gems_rope_forward = gems_rope_forward
+ 
+-    return gems_rope_forward(
++    return _gems_rope_forward(
+         query,
+         key,
+         cos,
+diff --git a/vllm_fl/dispatch/backends/flaggems/register_ops.py b/vllm_fl/dispatch/backends/flaggems/register_ops.py
+index 24da11f..836b862 100644
+--- a/vllm_fl/dispatch/backends/flaggems/register_ops.py
++++ b/vllm_fl/dispatch/backends/flaggems/register_ops.py
+@@ -9,23 +9,10 @@ Only impls for which use_flaggems_op(op_name) is True are passed to the registry
+ 
+ from __future__ import annotations
+ 
+-import functools
+-
+ from vllm_fl.dispatch.types import BackendImplKind, BackendPriority, OpImpl
+ from vllm_fl.utils import use_flaggems_op
+ 
+ 
+-def _bind_is_available(fn, is_available_fn):
+-    """Wrap a function and bind _is_available attribute for OpImpl.is_available() check."""
+-
+-    @functools.wraps(fn)
+-    def wrapper(*args, **kwargs):
+-        return fn(*args, **kwargs)
+-
+-    wrapper._is_available = is_available_fn
+-    return wrapper
+-
+-
+ def register_builtins(registry) -> None:
+     """
+     Register all FlagGems (DEFAULT) operator implementations.
+@@ -44,10 +31,8 @@ def register_builtins(registry) -> None:
+             op_name="dynamic_per_token_quant_int8",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(
+-                backend.dynamic_per_token_quant_int8,
+-                is_avail,
+-            ),
++            fn=backend.dynamic_per_token_quant_int8,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT + 10,
+         ),
+@@ -55,10 +40,8 @@ def register_builtins(registry) -> None:
+             op_name="dynamic_per_token_quant_int8",
+             impl_id="default.flagos_triton",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(
+-                backend.dynamic_per_token_quant_int8_triton,
+-                is_avail,
+-            ),
++            fn=backend.dynamic_per_token_quant_int8_triton,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+@@ -67,7 +50,8 @@ def register_builtins(registry) -> None:
+             op_name="silu_and_mul",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(backend.silu_and_mul, is_avail),
++            fn=backend.silu_and_mul,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+@@ -75,7 +59,8 @@ def register_builtins(registry) -> None:
+             op_name="gelu_and_mul",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(backend.gelu_and_mul, is_avail),
++            fn=backend.gelu_and_mul,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+@@ -84,7 +69,8 @@ def register_builtins(registry) -> None:
+             op_name="rms_norm",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(backend.rms_norm, is_avail),
++            fn=backend.rms_norm,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+@@ -93,7 +79,8 @@ def register_builtins(registry) -> None:
+             op_name="rotary_embedding",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(backend.rotary_embedding, is_avail),
++            fn=backend.rotary_embedding,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+@@ -102,7 +89,8 @@ def register_builtins(registry) -> None:
+             op_name="attention_backend",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(backend.attention_backend, is_avail),
++            fn=backend.attention_backend,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+@@ -111,7 +99,8 @@ def register_builtins(registry) -> None:
+             op_name="moe_align_block_size",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(backend.moe_align_block_size, is_avail),
++            fn=backend.moe_align_block_size,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+@@ -120,7 +109,8 @@ def register_builtins(registry) -> None:
+             op_name="moe_sum",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(backend.moe_sum, is_avail),
++            fn=backend.moe_sum,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+@@ -129,7 +119,8 @@ def register_builtins(registry) -> None:
+             op_name="topk_softmax",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(backend.topk_softmax, is_avail),
++            fn=backend.topk_softmax,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+@@ -138,7 +129,8 @@ def register_builtins(registry) -> None:
+             op_name="invoke_fused_moe_triton_kernel",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(backend.invoke_fused_moe_triton_kernel, is_avail),
++            fn=backend.invoke_fused_moe_triton_kernel,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+@@ -147,7 +139,8 @@ def register_builtins(registry) -> None:
+             op_name="grouped_topk",
+             impl_id="default.flagos",
+             kind=BackendImplKind.DEFAULT,
+-            fn=_bind_is_available(backend.grouped_topk, is_avail),
++            fn=backend.grouped_topk,
++            available_fn=is_avail,
+             vendor=None,
+             priority=BackendPriority.DEFAULT,
+         ),
+diff --git a/vllm_fl/dispatch/io_dumper.py b/vllm_fl/dispatch/io_dumper.py
+index 6fa4ba7..54f5c09 100644
+--- a/vllm_fl/dispatch/io_dumper.py
++++ b/vllm_fl/dispatch/io_dumper.py
+@@ -145,6 +145,7 @@ from .io_common import (
+     unregister_step_callback,
+ )
+ from .logger_manager import get_logger
++from .types import bump_dispatch_epoch
+ 
+ logger = get_logger("vllm_fl.dispatch.io_dump")
+ _print_logger = get_logger("vllm_fl.dispatch.io_print")
+@@ -1079,6 +1080,7 @@ def enable_io_dump(
+     _bg_workers = r_bg_workers
+     _enabled = True
+     set_io_active(True)
++    bump_dispatch_epoch()
+     _activate_hooks()
+ 
+     # Propagate resolved config to env vars so child processes
+@@ -1108,6 +1110,7 @@ def disable_io_dump() -> None:
+     global _enabled
+     _enabled = False
+     set_io_active(False)
++    bump_dispatch_epoch()
+     _deactivate_hooks()
+     # Drain all in-flight background tasks (no new submissions possible now).
+     _wait_and_flush()
+@@ -1773,6 +1776,7 @@ def _init_from_env() -> None:
+ 
+     _enabled = True
+     set_io_active(True)
++    bump_dispatch_epoch()
+ 
+     logger.info(
+         f"IO Dump enabled (env/yaml): rank={get_rank()}, "
+diff --git a/vllm_fl/dispatch/manager.py b/vllm_fl/dispatch/manager.py
+index 9bc172f..bfe8ea3 100644
+--- a/vllm_fl/dispatch/manager.py
++++ b/vllm_fl/dispatch/manager.py
+@@ -14,7 +14,7 @@ from typing import Callable, Dict, Optional, Set, Tuple
+ 
+ from .registry import OpRegistry
+ from .policy import SelectionPolicy, get_policy
+-from .types import OpImpl, BackendImplKind, match_token
++from .types import OpImpl, BackendImplKind, bump_dispatch_epoch, match_token
+ from .io_dumper import (
+     dump_before,
+     dump_after,
+@@ -131,6 +131,7 @@ class OpManager:
+             self._candidates_cache.clear()
+             self._called_ops.clear()
+             self._failed_impls.clear()
++            bump_dispatch_epoch()
+             logger.debug("OpManager reset after fork")
+ 
+     def bump_policy_epoch(self) -> None:
+@@ -144,6 +145,7 @@ class OpManager:
+             self._dispatch_cache.clear()
+             self._candidates_cache.clear()
+             self._failed_impls.clear()
++            bump_dispatch_epoch()
+             logger.debug(f"Policy epoch bumped to {self._state.policy_epoch}")
+ 
+     def clear_failed_impls(self, op_name: Optional[str] = None) -> None:
+@@ -211,6 +213,7 @@ class OpManager:
+             self._state.policy_epoch += 1
+             self._dispatch_cache.clear()
+             self._candidates_cache.clear()
++            bump_dispatch_epoch()
+ 
+             # Print initialization summary
+             snap = self._registry.snapshot()
+@@ -635,3 +638,4 @@ def reset_default_manager() -> None:
+ 
+     with _manager_lock:
+         _default_manager = None
++        bump_dispatch_epoch()
+diff --git a/vllm_fl/dispatch/policy.py b/vllm_fl/dispatch/policy.py
+index e7f0613..9c2d897 100644
+--- a/vllm_fl/dispatch/policy.py
++++ b/vllm_fl/dispatch/policy.py
+@@ -16,6 +16,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
+ 
+ 
+ from vllm_fl.utils import get_op_config
++from .types import bump_dispatch_epoch
+ 
+ 
+ logger = logging.getLogger(__name__)
+@@ -185,6 +186,7 @@ class PolicyManager:
+         """Bump the policy epoch and return the new value."""
+         with self._policy_epoch_lock:
+             self._policy_epoch += 1
++            bump_dispatch_epoch()
+             return self._policy_epoch
+ 
+     def get_policy(self) -> SelectionPolicy:
+diff --git a/vllm_fl/dispatch/types.py b/vllm_fl/dispatch/types.py
+index 6ff1763..7a2ea86 100644
+--- a/vllm_fl/dispatch/types.py
++++ b/vllm_fl/dispatch/types.py
+@@ -10,6 +10,15 @@ from dataclasses import dataclass
+ from enum import Enum
+ from typing import Any, Callable, Optional, Set
+ 
++_DISPATCH_EPOCH: int = 0
++
++
++def bump_dispatch_epoch() -> int:
++    """Increment the global dispatch invalidation epoch."""
++    global _DISPATCH_EPOCH
++    _DISPATCH_EPOCH += 1
++    return _DISPATCH_EPOCH
++
+ 
+ class BackendImplKind(str, Enum):
+     """
+@@ -64,6 +73,7 @@ class OpImpl:
+     priority: int = 0
+     supported_dtypes: Optional[Set[str]] = None
+     min_arch: Optional[str] = None
++    available_fn: Optional[Callable[[], bool]] = None
+ 
+     def __post_init__(self):
+         if self.kind == BackendImplKind.VENDOR and not self.vendor:
+@@ -75,9 +85,11 @@ class OpImpl:
+         """
+         Check if this implementation is available.
+ 
+-        Looks for a _is_available attribute on the function.
++        Checks `available_fn` first, then falls back to `_is_available` on `fn`.
+         """
+-        avail_fn = getattr(self.fn, "_is_available", None)
++        avail_fn = self.available_fn
++        if avail_fn is None:
++            avail_fn = getattr(self.fn, "_is_available", None)
+         if callable(avail_fn):
+             try:
+                 return bool(avail_fn())
+diff --git a/vllm_fl/ops/rotary_embedding.py b/vllm_fl/ops/rotary_embedding.py
+index a554f24..2322a93 100644
+--- a/vllm_fl/ops/rotary_embedding.py
++++ b/vllm_fl/ops/rotary_embedding.py
+@@ -22,6 +22,28 @@ class RotaryEmbeddingFL(RotaryEmbedding):
+             head_size, rotary_dim, max_position_embeddings, base,
+             is_neox_style, dtype
+         )
++        self._cached_cos: Optional[torch.Tensor] = None
++        self._cached_sin: Optional[torch.Tensor] = None
++        self._cached_device: Optional[torch.device] = None
++        self._cached_cache_ptr: int = -1
++
++    def _get_cos_sin(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
++        cache_ptr = self.cos_sin_cache.data_ptr()
++        if (
++            self._cached_cos is not None
++            and self._cached_device == device
++            and self._cached_cache_ptr == cache_ptr
++        ):
++            return self._cached_cos, self._cached_sin
++
++        if self.cos_sin_cache.device != device:
++            self.cos_sin_cache = self.cos_sin_cache.to(device)
++        cos, sin = self.cos_sin_cache.chunk(2, dim=-1)
++        self._cached_cos = cos.contiguous()
++        self._cached_sin = sin.contiguous()
++        self._cached_device = device
++        self._cached_cache_ptr = self.cos_sin_cache.data_ptr()
++        return self._cached_cos, self._cached_sin
+ 
+     def forward_oot(
+         self,
+@@ -29,7 +51,6 @@ class RotaryEmbeddingFL(RotaryEmbedding):
+         query: torch.Tensor,
+         key: Optional[torch.Tensor] = None,
+     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+-        self.cos_sin_cache: torch.Tensor = self.cos_sin_cache.to(positions.device)
+         positions = positions.flatten()
+         num_tokens = positions.shape[0]
+ 
+@@ -44,7 +65,7 @@ class RotaryEmbeddingFL(RotaryEmbedding):
+             query_pass = query[..., self.rotary_dim:]
+             key_pass = key[..., self.rotary_dim:]
+ 
+-        cos, sin = self.cos_sin_cache.chunk(2, dim=-1)
++        cos, sin = self._get_cos_sin(positions.device)
+ 
+         q_embed, k_embed = _rotary_embedding(
+             self,
+diff --git a/vllm_fl/platform.py b/vllm_fl/platform.py
+index 86bd70b..412609f 100644
+--- a/vllm_fl/platform.py
++++ b/vllm_fl/platform.py
+@@ -190,7 +190,13 @@ class PlatformFL(Platform):
+                 cache_config.block_size = 64
+                 logger.info("Setting kv cache block size to 64 for MUSA.")
+             else:
+-                cache_config.block_size = 16
++                default_block_size = int(os.environ.get("VLLM_FL_KV_BLOCK_SIZE", "32"))
++                cache_config.block_size = default_block_size
++                logger.info(
++                    "Setting kv cache block size to %d for %s.",
++                    default_block_size,
++                    cls.vendor_name,
++                )
+         if cls.device_type == "npu":
+             from vllm_fl.dispatch.backends.vendor.ascend.patch import refresh_block_size
+ 
